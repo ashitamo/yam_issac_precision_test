@@ -1,5 +1,7 @@
 # YAM Pick-and-Insert
 
+**目前暫不啟動重訓；先確認[完整 setup（精簡版）](docs/EXPERIMENT_SETUP_CURRENT.md)。**
+
 > 此分支：`compat/isaaclab-2.1`，目標為 **Isaac Lab 2.1.0 + Isaac Sim 4.5.0 + Python 3.10**。
 > 原 Isaac Sim 6 版本保留在 `main`（分支起點 `d234683`）。
 > Ubuntu 22.04.5／550.144.03／4090×2 已完成原生啟動、reset、Jacobian、RGB-D 與雙程序小批驗證。

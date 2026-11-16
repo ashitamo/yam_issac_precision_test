@@ -1,5 +1,7 @@
 # YAM Pick-and-Insert 交接
 
+**目前暫不啟動重訓；先確認[完整 setup（精簡版）](docs/EXPERIMENT_SETUP_CURRENT.md)。**
+
 更新：2026-11-13。目標機：Ubuntu22.04、RTX4090×2。
 **最新授權：並行架設官方 Git ACT／DP 訓練及開始收資料。0.50 mm 收錄已啟動，container 中斷後續收；模型僅短訓練驗證，未完成正式 100 epochs。**
 日常指令保留在 [README](README.md)；本文件說明版本、設計、資料與風險。

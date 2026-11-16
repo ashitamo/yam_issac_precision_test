@@ -1,5 +1,7 @@
 # Isaac Lab Pick-and-Insert 實驗規劃 V1.3
 
+> 2026-11-16：目前實際執行參數與官方設定差異，見[完整 setup（精簡版）](EXPERIMENT_SETUP_CURRENT.md)。本輪只確認設定，暫不啟動重訓；下方歷史進度不代表最新實作狀態。
+
 > **研究主題（暫定）**：Investigating Precision Limitations, Overfitting, and Impedance Control in Imitation Learning for Peg-in-Hole Manipulation  
 > **更新重點**：不同 Radial Clearance 對應**不同的 Demonstration Dataset 與獨立訓練的 Policy**；不做 Multi-Clearance Training。Peg 由 Gripper 實際夾取，而非固定於末端。
 >
