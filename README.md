@@ -8,6 +8,10 @@
 > 四公差各原始4/4、完整process reset後TCP回播4/4；這批位置／姿態差皆0。同程序0.10mm仍3/4，另外保留診斷。
 > 下方既有收集統計與效能數字屬於 main，不代表本分支已完成原生驗證。
 
+2026-11-16 最新優化：新增 CPU16 runtime、batch64／TF32 配置、validation 5%時間預算及1–4點 rollout 子集。
+四公差CPU16中央expert小測均成功，單點 learned-policy 仍未成功插入；詳見
+[實測與限制](docs/OPTIMIZATION_V2.md)。原GPU192資料及舊結果保留，快速設定不等於已證實全網格相容。
+
 YAM 夾取白色 peg，搬運至黑色工件並插入、開爪，最後確認 peg 落底。
 目前可開啟環境、執行 scripted expert，以及**多環境 RGB-D 收集與可選 action 回播**。
 已提供四種公差的 17×17 全網格批次收集；交錯分割與共用 loader 已完成；官方 ACT／DP 的訓練入口已接通，正式訓練與閉迴路評估仍待執行。

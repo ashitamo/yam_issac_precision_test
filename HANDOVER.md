@@ -4,6 +4,16 @@
 **最新授權：並行架設官方 Git ACT／DP 訓練及開始收資料。0.50 mm 收錄已啟動，container 中斷後續收；模型僅短訓練驗證，未完成正式 100 epochs。**
 日常指令保留在 [README](README.md)；本文件說明版本、設計、資料與風險。
 
+## 2026-11-16 優先接手狀態
+
+- 既有四公差資料均289/289 accepted；舊ACT／DP 0.50 mm百epoch訓練已完成。下方11/13文字為歷史。
+- `0201932`為本輪前的內容commit，`8b0a6b6`為validation時間預算commit。
+- 新增`configs/{act,dp}_pose_v4_fast.json`：batch64／TF32、validation≤5%預算、CPU16單中央點rollout。模型仍官方Git checkout，未改成自製policy。
+- CPU16四公差中央expert與0.10／0.50邊角小測成功。中央舊TCP回播成功，0.50邊角TCP／native joint回播仍失敗。未要求重收資料，未放寬正式來源hash驗證。
+- 單點learned rollout仍未插入成功；追加單點擬合也未解決，禁止將低loss、expert成功或診斷截斷當模型成功。
+- 全資料的新百epoch訓練尚未重啟；這輪只有明確標示的temp短訓練、診斷及單點queue驗證，未跑289點。
+- 詳見[完整實測](docs/OPTIMIZATION_V2.md)，精簡報告在`outputs/reports/optimization_v2_20261116.json`。
+
 ## Absolute TCP V2（目前優先資訊）
 
 - 正式精密驗收使用 `validate_absolute_tcp.py`：收錄程序退出→全新程序TCP回播。這是完整process reset；同程序0.10mm仍有失敗，另外保留診斷，不宣稱已修成完全重現。

@@ -318,6 +318,8 @@ class YamPickInsertEnv:
         self.last_action = torch.zeros((self.num_envs, 7), device=self.device)
         self.legacy_pose_reads = False  # paired performance reference only
         self.profile_seconds = None
+        self.include_diagnostics = True
+        self.lean_step = False
         self._hole_position_base = torch.as_tensor(np.asarray(scene.workpiece_positions), dtype=torch.float32, device=self.device).clone()
 
     def reset(self, env_ids=None, *, reset_mode='state'):
@@ -420,13 +422,20 @@ class YamPickInsertEnv:
             episode_time_s=self.episode_steps.double() * self.physics_dt,
             episode_id=self.scene.episode_count.clone(),
             diagnostics={name: tensor(getattr(art.data, name)).detach().clone()
-                for name in ('joint_pos', 'joint_vel', 'joint_pos_target', 'applied_torque', 'computed_torque')},
+                for name in (('joint_pos', 'joint_vel', 'joint_pos_target', 'applied_torque', 'computed_torque') if self.include_diagnostics else ('joint_pos',))},
             privileged=dict(peg_pose_base=peg_pose.detach().clone(),
                 peg_linear_velocity=tensor(peg.data.root_lin_vel_w).detach().clone(),
                 hole_position_base=self._hole_position_base.clone()))
 
-    def _update_task(self):
-        obs = self.get_observations()
+    def _minimal_task_observations(self):
+        peg=self.scene.peg;origins=self.scene.scene.env_origins
+        pose=torch.cat([tensor(peg.data.root_pos_w)-origins,wxyz_to_xyzw(tensor(peg.data.root_quat_w))],dim=1)
+        q=tensor(self.robot.articulation.data.joint_pos)
+        opening=(-2*q[:,self.robot.gripper_joint_indices].mean(dim=1)-self.robot.config.gripper_contact_overlap_m).clamp(0.,self.robot.max_gripper_opening_m)
+        return dict(gripper_opening=opening[:,None],privileged=dict(peg_pose_base=pose))
+
+    def _update_task(self, minimal=False):
+        obs = self._minimal_task_observations() if minimal else self.get_observations()
         pose = obs['privileged']['peg_pose_base'].cpu().numpy()
         opened = obs['gripper_opening'][:, 0].cpu().numpy() >= cfg.GRASP_OPENING_M - cfg.CLOSE_GAP_TOLERANCE_M
         active = (~(self.terminated | self.truncated)).cpu().tolist()
@@ -501,10 +510,12 @@ class YamPickInsertEnv:
             self.global_steps += 1
             self.episode_steps[~(self.terminated | self.truncated)] += 1
             stamp = clock()
-            obs = self._update_task()
+            obs = self._update_task(minimal=self.lean_step and physics_observer is None and substep<self.substeps-1)
             charge('observations_and_task', stamp)
             done = self.terminated | self.truncated
-            for index in torch.where(done & ~before_done)[0].cpu().tolist():
+            newly_done=torch.where(done & ~before_done)[0].cpu().tolist()
+            if newly_done and 'ee_pose_base' not in obs:obs=self.get_observations()
+            for index in newly_done:
                 self.terminal_observations.setdefault(index, self._observation_row(obs, index))
             if physics_observer is not None:
                 stamp = clock()
@@ -598,6 +609,7 @@ class DeltaCartesianYamEnv:
         self.jacobian_provider = jacobian_provider or self.env.robot.get_ee_jacobian_base
         self.last_joint_target = None
         self.boundary_observation = None
+        self.capture_servo_trace = True
 
     def reset(self, env_ids=None, *, reset_mode=None):
         obs, info = (self.env.reset(env_ids) if reset_mode is None
@@ -659,32 +671,34 @@ class DeltaCartesianYamEnv:
             proposal = self.controller.compute(obs['ee_pose_base'][:, :3], obs['ee_pose_base'][:, 3:],
                 self.jacobian_provider(), obs['joint_position'])
             limit = cfg.ARM_COMMAND_SPEED_RAD_S * self.env.control_period
-            slew_flags.append((proposal - self.last_joint_target).abs() > limit)
+            if self.capture_servo_trace:slew_flags.append((proposal - self.last_joint_target).abs() > limit)
             q_target = self.last_joint_target + (proposal - self.last_joint_target).clamp(-limit, limit)
-            limit_flags.append((q_target < bounds[..., 0]) | (q_target > bounds[..., 1]))
+            if self.capture_servo_trace:limit_flags.append((q_target < bounds[..., 0]) | (q_target > bounds[..., 1]))
             q_target = torch.maximum(torch.minimum(q_target, bounds[..., 1]), bounds[..., 0])
             joint_action = torch.cat([q_target, opening], dim=1)
-            servo_times.append(obs['physics_timestamp_s'].clone())
+            if self.capture_servo_trace:servo_times.append(obs['physics_timestamp_s'].clone())
             obs, current_reward, terminated, truncated, info = self.env.step(joint_action,
                 render=render and servo == self.servo_steps - 1, physics_observer=physics_observer)
             self.last_joint_target = obs['previous_action'][:, :6].clone()
-            joint_commands.append(obs['previous_action'].clone())
-            servo_states.append(obs['joint_position'].clone())
-            native_targets.append(obs['diagnostics']['joint_pos_target'].clone())
-            feedforwards.append(getattr(self.env.robot, 'arm_feedforward_effort', torch.zeros_like(q_target)).clone())
-            drive_limits.append(getattr(self.env.robot, 'arm_drive_effort_limits', torch.zeros_like(q_target)).clone())
+            if self.capture_servo_trace:
+                joint_commands.append(obs['previous_action'].clone())
+                servo_states.append(obs['joint_position'].clone())
+                native_targets.append(obs['diagnostics']['joint_pos_target'].clone())
+                feedforwards.append(getattr(self.env.robot, 'arm_feedforward_effort', torch.zeros_like(q_target)).clone())
+                drive_limits.append(getattr(self.env.robot, 'arm_drive_effort_limits', torch.zeros_like(q_target)).clone())
             reward += current_reward
             final.update(info['final_observation'])
         self.boundary_observation = obs
-        info.update(action_schema=self.ACTION_SCHEMA, policy_period_s=self.period,
-            servo_steps=self.servo_steps, commanded_pose_base=target.clone(),
-            policy_action=actions.clone(), servo_joint_actions=torch.stack(joint_commands),
-            servo_native_joint_targets=torch.stack(native_targets),
-            servo_feedforward_efforts=torch.stack(feedforwards), servo_drive_effort_limits=torch.stack(drive_limits),
-            servo_command_timestamp_s=torch.stack(servo_times),
-            servo_measured_joint_position=torch.stack(servo_states),
-            servo_slew_limited=torch.stack(slew_flags), servo_joint_limit_hit=torch.stack(limit_flags),
-            newly_done=((terminated | truncated) & ~before_done), final_observation=final)
+        info.update(action_schema=self.ACTION_SCHEMA,policy_period_s=self.period,servo_steps=self.servo_steps,
+            commanded_pose_base=target.clone(),policy_action=actions.clone(),
+            newly_done=((terminated | truncated) & ~before_done),final_observation=final,
+            servo_trace_captured=self.capture_servo_trace)
+        if self.capture_servo_trace:
+            info.update(servo_joint_actions=torch.stack(joint_commands),
+                servo_native_joint_targets=torch.stack(native_targets),servo_feedforward_efforts=torch.stack(feedforwards),
+                servo_drive_effort_limits=torch.stack(drive_limits),servo_command_timestamp_s=torch.stack(servo_times),
+                servo_measured_joint_position=torch.stack(servo_states),servo_slew_limited=torch.stack(slew_flags),
+                servo_joint_limit_hit=torch.stack(limit_flags))
         return obs, reward, terminated, truncated, info
 
     def _target(self, actions, obs):

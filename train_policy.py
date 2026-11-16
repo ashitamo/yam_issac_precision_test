@@ -17,6 +17,7 @@ from torch.utils.data import DataLoader,Subset
 from dataset_v2 import AbsoluteTcpDataset,Normalizer
 from grid_splits import DEFAULT_MANIFEST,digest,load_manifest
 from validation_schedule import ValidationBudget,fixed_subset_indices
+from training_precision import configure_precision,autocast_training
 from policies import build_policy
 from policies.inference import prepare_batch
 
@@ -35,7 +36,7 @@ def checkpoint_save(path,value):
 
 
 def source_hashes():
-    files=[ROOT/'train_policy.py',ROOT/'validation_schedule.py',ROOT/'dataset_v2.py',ROOT/'grid_splits.py',*sorted((ROOT/'policies').glob('*.py'))]
+    files=[ROOT/'train_policy.py',ROOT/'validation_schedule.py',ROOT/'training_precision.py',ROOT/'dataset_v2.py',ROOT/'grid_splits.py',*sorted((ROOT/'policies').glob('*.py'))]
     files += sorted((ROOT/'third_party/act').rglob('*.py')) + sorted((ROOT/'third_party/diffusion_policy/diffusion_policy').rglob('*.py'))
     files += [ROOT/'third_party/policies.lock.json']
     return {str(p.relative_to(ROOT)):hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
@@ -90,7 +91,8 @@ def validate(model,loader,device,image_size,seed,max_batches=None,max_seconds=No
             batch_start=time.perf_counter()
             batch=next(iterator)
             prepared=prepare_batch(batch,device,image_size)
-            values=model.loss(prepared,generator=generator)
+            with autocast_training(getattr(model,'training_precision','fp32'),device):
+                values=model.loss(prepared,generator=generator)
             size=len(batch['actions']);samples+=size;batches+=1
             for key,value in values.items():
                 if not torch.isfinite(value):raise RuntimeError('Non-finite validation metric: '+key)
@@ -124,11 +126,14 @@ def train(args):
     if device.type=='cuda':torch.cuda.set_device(device)
     seed=options['seed'];random.seed(seed);np.random.seed(seed);torch.manual_seed(seed)
     torch.backends.cudnn.benchmark=False;torch.backends.cudnn.deterministic=True
-    torch.backends.cuda.matmul.allow_tf32=False
-    torch.backends.cudnn.allow_tf32=False
+    precision=options.get('precision','fp32')
+    configure_precision(precision,device)
+    if precision=='bf16':model_config['fp32_action_head']=True
     output=args.output_dir.resolve()
     frozen_sources=source_hashes()
     latest=output/'checkpoints/latest.pt'
+    initialization=None
+    if args.resume and getattr(args,'initialize_from',None):raise ValueError('Choose resume or initialization, not both')
     if args.resume:
         state=torch.load(latest,map_location='cpu',weights_only=False)
         if state.get('schema')!='yam_policy_checkpoint_v1':raise ValueError('Unsupported checkpoint')
@@ -138,6 +143,14 @@ def train(args):
     else:
         if output.exists() and any(output.iterdir()):raise FileExistsError('Choose a new output directory or --resume')
         state=None;normalizer=None
+        if getattr(args,'initialize_from',None):
+            initialization=torch.load(args.initialize_from,map_location='cpu',weights_only=False)
+            if initialization.get('schema')!='yam_policy_checkpoint_v1':raise ValueError('Unsupported initialization checkpoint')
+            if initialization['config']['model']['algorithm']!=model_config['algorithm']:raise ValueError('Initialization algorithm mismatch')
+            if initialization['config']['training']['normalization']!=options['normalization']:raise ValueError('Initialization normalization mode mismatch')
+            for key in ('observation_horizon','action_horizon','state_representation','action_representation','state_dim','action_dim','image_size'):
+                if initialization['config']['model'].get(key)!=model_config.get(key):raise ValueError('Initialization interface mismatch: '+key)
+            normalizer=Normalizer(initialization['normalization'],options['normalization'])
     if (output/'STOP_REQUESTED').exists():raise RuntimeError('Remove the explicit STOP_REQUESTED marker before resuming')
     common=dict(clearance_mm=args.clearance_mm,split_manifest=args.split_manifest,
         observation_horizon=model_config['observation_horizon'],action_horizon=model_config['action_horizon'],
@@ -145,6 +158,8 @@ def train(args):
     train_data=AbsoluteTcpDataset(args.data_dirs,split='train',normalizer=normalizer,**common)
     val_data=AbsoluteTcpDataset(args.data_dirs,split='val',normalizer=normalizer,**common)
     signature=data_signature(train_data,val_data)
+    if initialization is not None:
+        normalizer.check(train_data.audit);normalizer.check(val_data.audit)
     if state is not None and state['data_signature']!=signature:
         raise ValueError('Train/Val episode set changed; start a new run rather than resuming on growing data')
     if normalizer is None:
@@ -155,8 +170,12 @@ def train(args):
     atomic_json(output/'config.json',config)
     atomic_json(output/'data_audit.json',dict(train=train_data.audit,val=val_data.audit,data_signature=signature))
     if not (output/'normalization.json').exists():normalizer.save(output/'normalization.json')
-    effective_config=dict(model_config,backbone_weights='none') if args.resume else model_config
+    effective_config=dict(model_config,backbone_weights='none') if args.resume or initialization is not None else model_config
     model=build_policy(effective_config).to(device)
+    model.training_precision=precision
+    if initialization is not None:
+        model.load_state_dict(initialization['ema'] if initialization.get('ema') is not None else initialization['model'])
+        model.to(device)
     optimizer=torch.optim.AdamW(model.parameters(),lr=options['learning_rate'],weight_decay=options['weight_decay'])
     steps_per_epoch=math.ceil(len(train_data)/options['batch_size'])
     total_steps=options['epochs']*steps_per_epoch
@@ -177,6 +196,8 @@ def train(args):
         train_positions=train_data.audit['available_positions'],val_positions=val_data.audit['available_positions'],
         full_coverage=train_data.audit['full_coverage'] and val_data.audit['full_coverage'],
         resume_count=(state.get('resume_count',0)+1 if state else 0))
+    if initialization is not None:report['initialization_checkpoint']=str(args.initialize_from.resolve())
+    elif state is not None and state.get('initialization_checkpoint'):report['initialization_checkpoint']=state['initialization_checkpoint']
     budget=ValidationBudget(options['validation_budget'],state.get('validation_budget') if state else None) if options.get('validation_budget') else None
     writer=None
     before_logger=rng_state(device)
@@ -198,7 +219,7 @@ def train(args):
             ema=ema.state_dict() if ema is not None else None,optimizer=optimizer.state_dict(),scheduler=scheduler.state_dict(),
             normalization=normalizer.stats,global_step=global_step,next_epoch=next_epoch,next_batch=next_batch,
             best_val=best,rng=rng_state(device),data_signature=signature,training_source_sha256=frozen_sources,
-            collection_metadata=metadata,run_kind=run_kind,resume_count=report['resume_count'])
+            collection_metadata=metadata,run_kind=run_kind,resume_count=report['resume_count'],initialization_checkpoint=report.get('initialization_checkpoint'))
         if budget is not None:checkpoint['validation_budget']=budget.state_dict()
         checkpoint['epoch_accumulator']=dict(sums=totals,samples=samples) if next_batch else dict(sums={},samples=0)
         checkpoint_save(path,checkpoint)
@@ -238,7 +259,8 @@ def train(args):
                     cursor=(epoch,batch_index);break
                 prepared=prepare_batch(batch,device,options['image_size'])
                 optimizer.zero_grad(set_to_none=True)
-                values=model.loss(prepared)
+                with autocast_training(precision,device):
+                    values=model.loss(prepared)
                 if not torch.isfinite(values['loss']):raise RuntimeError('Non-finite training loss')
                 values['loss'].backward()
                 norm=torch.nn.utils.clip_grad_norm_(model.parameters(),options['gradient_clip'])
@@ -294,10 +316,16 @@ def train(args):
                 if epoch+1 in rollout_epochs:
                     requests=output/'rollout_requests';requests.mkdir(exist_ok=True)
                     split=load_manifest(args.split_manifest)
-                    atomic_json(requests/f'epoch_{epoch+1:03d}.json',dict(schema='yam_rollout_request_v1',
+                    selected=options.get('rollout_grid_ids')
+                    if selected is not None and (not 1<=len(selected)<=4 or len(set(selected))!=len(selected) or not set(selected)<=set(split['groups']['train']+split['groups']['val'])):
+                        raise ValueError('Diagnostic rollout requires1–4 unique known grid positions')
+                    request=dict(schema='yam_rollout_request_v2' if selected is not None else 'yam_rollout_request_v1',
                         state='pending_runner',checkpoint=str((output/f'checkpoints/epoch_{epoch+1:03d}.pt').resolve()),
-                        split_manifest_sha256=digest(split),grid_ids=split['groups']['rollout_train']+split['groups']['rollout_val'],
-                        train_positions=16,val_positions=16,reset_strategy='fresh_process'))
+                        split_manifest_sha256=digest(split),grid_ids=selected if selected is not None else split['groups']['rollout_train']+split['groups']['rollout_val'],
+                        train_positions=len(set(selected)&set(split['groups']['train'])) if selected is not None else 16,
+                        val_positions=len(set(selected)&set(split['groups']['val'])) if selected is not None else 16,reset_strategy='fresh_process')
+                    if selected is not None:request.update(scope='development_subset',runtime_profile=options.get('rollout_runtime_profile'),execution_horizon=options.get('rollout_execution_horizon',8))
+                    atomic_json(requests/f'epoch_{epoch+1:03d}.json',request)
                     if options.get('rollout_enabled',False):
                         import subprocess
                         lock=output/'rollout_runner.lock'
@@ -337,6 +365,7 @@ def main():
     parser.add_argument('--allow_partial',action='store_true')
     parser.add_argument('--smoke',action='store_true')
     parser.add_argument('--resume',action='store_true')
+    parser.add_argument('--initialize_from',type=Path,help='New run from weights and their original Train-only normalizer; fresh optimizer')
     parser.add_argument('--max_steps',type=int)
     parser.add_argument('--val_batches',type=int)
     parser.add_argument('--epochs',type=int)

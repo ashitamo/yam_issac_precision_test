@@ -139,7 +139,7 @@ class GraspValidation:
         self.hole_top[2] += cfg.WORKPIECE_HEIGHT_M
 
     def _joint_values(self, name, ids=None):
-        if getattr(self, "observation", None) is not None:
+        if getattr(self, "observation", None) is not None and name in self.observation["diagnostics"]:
             value = self.observation["diagnostics"][name][self.env_id]
         else:
             raw = getattr(self.robot.articulation.data, name)

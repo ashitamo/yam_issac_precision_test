@@ -11,7 +11,12 @@ def main():
  p.add_argument('--cameras',action='store_true');p.add_argument('--profile',action='store_true')
  p.add_argument('--no_runtime_queries',action='store_true')
  p.add_argument('--max_sim_seconds',type=float,default=60)
- args=p.parse_args();sys.path.insert(0,str(args.source_root.resolve()));out=args.output_dir.resolve();out.mkdir(parents=True,exist_ok=False)
+ p.add_argument('--runtime_profile',choices=['reference_gpu192','fast_cpu16','fast_cpu32'])
+ p.add_argument('--solver_iterations',type=int,choices=[4,8,16,32,64,96,128,192])
+ args=p.parse_args()
+ from simulation_runtime import resolve_runtime
+ args.device,args.solver_iterations=resolve_runtime(args.runtime_profile,args.device,args.solver_iterations)
+ sys.path.insert(0,str(args.source_root.resolve()));out=args.output_dir.resolve();out.mkdir(parents=True,exist_ok=False)
  args.enable_cameras=args.cameras;launcher=AppLauncher(args)
  try:
   import numpy as np,torch
@@ -24,6 +29,8 @@ def main():
   from isaaclab import sim as sim_utils
   np.random.seed(0);torch.manual_seed(0)
   for key,value in cfg.EXPERT_FAST_OVERRIDES.items():setattr(cfg,key,value)
+  if args.solver_iterations is not None:
+   cfg.SCENE_MIN_POSITION_ITERATIONS=args.solver_iterations;cfg.PEG_POSITION_ITERATIONS=args.solver_iterations
   cfg.INITIAL_POSE_PROFILE='grid_center';cfg.INITIAL_ARM_JOINT_POSITIONS=tuple(grid_center_initial_configuration()['q'])
   sim=create_simulation(args.device)
   import carb
@@ -39,7 +46,10 @@ def main():
   if args.no_runtime_queries:sim.get_physics_context().set_enable_scene_query_support(False)
   low=YamPickInsertEnv(scene,args.clearance_mm,max_episode_seconds=args.max_sim_seconds)
   if hasattr(low,'cache_cpu_observations'):low.cache_cpu_observations=True
-  env=CartesianYamEnv(low);obs,_=env.reset(reset_mode='simulation')
+  env=CartesianYamEnv(low)
+  if args.runtime_profile and args.runtime_profile.startswith('fast_cpu'):
+   low.include_diagnostics=False;low.lean_step=True;env.capture_servo_trace=False
+  obs,_=env.reset(reset_mode='simulation')
   if camera:
    for _ in range(8):camera.capture(sim,low.global_steps*low.physics_dt,force=True)
   expert=ParallelExpert(scene,out/'expert',args.clearance_mm,observation=obs)

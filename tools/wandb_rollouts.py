@@ -16,7 +16,7 @@ def main():
     if len(rows)<=cursor:return
     run=wandb.init(project='yam-pick-insert',id=identity,resume='allow' if a.mode=='online' else None,
         mode=a.mode,dir=str(ROOT/'outputs/wandb'),name=directory.name+'-rollout-'+directory.parent.name,
-        group=directory.parent.name,job_type='policy-rollout',config={'training_run':relative,'positions':32,'train':16,'val':16})
+        group=directory.parent.name,job_type='policy-rollout',config={'training_run':relative,'positions':rows[-1]['summary']['all']['total'],'train':rows[-1]['summary']['train']['total'],'val':rows[-1]['summary']['val']['total']})
     run.define_metric('checkpoint_epoch');run.define_metric('*',step_metric='checkpoint_epoch')
     try:
         for row in rows[cursor:]:

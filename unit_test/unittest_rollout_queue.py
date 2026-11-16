@@ -19,7 +19,6 @@ class QueueTests(unittest.TestCase):
         rows,ids=self.rows()
         for changed in (rows[:-1],rows[:-1]+[rows[0]],[dict(r,state='running') for r in rows]):
             with self.assertRaises(ValueError):aggregate(changed,ids)
-if __name__=='__main__':unittest.main()
 
 class EndToEndQueueTests(unittest.TestCase):
     def test_all32_batches_write_one_completed_event(self):
@@ -44,3 +43,27 @@ class EndToEndQueueTests(unittest.TestCase):
             event=json.loads((root/'rollout_metrics.jsonl').read_text())
             self.assertEqual(event['summary']['all']['completed'],32)
             self.assertEqual(event['summary']['all']['timeouts'],32)
+
+class SmallQueueTests(unittest.TestCase):
+    def test_onepoint_request_never_expands_into_full_grid(self):
+        import tempfile,json
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from tools.run_policy_rollouts import process
+        from grid_splits import digest
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);request=root/'rollout_requests/epoch_010.json';request.parent.mkdir()
+            checkpoint=root/'epoch_010.pt';checkpoint.write_bytes(b'fixed checkpoint');split=load_manifest()
+            request.write_text(json.dumps(dict(schema='yam_rollout_request_v2',scope='development_subset',runtime_profile='fast_cpu16',execution_horizon=1,state='pending_runner',checkpoint=str(checkpoint),grid_ids=['r08_c08'],split_manifest_sha256=digest(split))))
+            args=SimpleNamespace(batch_envs=4,infra_attempts=2,device='cuda:0',min_free_mib=1,scope='development_32',wandb=False)
+            def worker(checkpoint,out,batch,args,stop):
+                self.assertEqual(batch,['r08_c08']);self.assertEqual(args.runtime_profile,'fast_cpu16');self.assertEqual(args.execution_horizon,1)
+                return [dict(grid_id='r08_c08',group='train',state='completed',task_success=False,preinsertion=None,reason='policy_timeout')]
+            with patch('tools.run_policy_rollouts.ROOT',root),patch('tools.run_policy_rollouts.free_memory',return_value=20000),patch('tools.run_policy_rollouts.worker',side_effect=worker) as fake:
+                process(request,args);self.assertEqual(fake.call_count,1)
+            event=json.loads((root/'rollout_metrics.jsonl').read_text())
+            self.assertEqual(event['scope'],'development_subset');self.assertEqual(event['summary']['all']['total'],1)
+            self.assertEqual(event['summary']['val']['total'],0)
+
+if __name__=='__main__':unittest.main()

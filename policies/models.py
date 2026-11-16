@@ -6,6 +6,7 @@ import sys
 import torch
 from torch import nn
 from torch.nn import functional as F
+from .precision import protect_output_head
 
 ROOT = Path(__file__).resolve().parents[1]
 for path in (Path('/workspace/yam_policy_deps'), ROOT/'third_party/act',
@@ -48,6 +49,7 @@ class ACTPolicy(nn.Module):
             dim_feedforward=4*config['hidden_dim'], dropout=config['dropout'], pre_norm=False,
             backbone='resnet18', lr_backbone=1e-5, masks=False, dilation=False,
             position_embedding='sine', pretrained_backbone=config.get('backbone_weights')=='imagenet'))
+        if config.get('fp32_action_head',False):protect_output_head(self.model.action_head)
         self.register_buffer('rgb_mean', torch.tensor([.485,.456,.406]).view(1,1,3,1,1))
         self.register_buffer('rgb_std', torch.tensor([.229,.224,.225]).view(1,1,3,1,1))
 
@@ -64,6 +66,7 @@ class ACTPolicy(nn.Module):
         valid = batch['action_valid'].unsqueeze(-1).expand_as(pred)
         l1 = (F.l1_loss(pred,batch['actions'],reduction='none')*valid).sum((1,2))/valid.sum((1,2)).clamp_min(1)
         l1 = l1.mean()
+        mu,logvar=mu.float(),logvar.float()
         kl = (-.5*(1+logvar-mu.square()-logvar.exp()).sum(1)).mean()
         return dict(loss=l1+self.config['kl_weight']*kl,l1=l1,kl=kl)
 
@@ -97,6 +100,7 @@ class DiffusionPolicy(nn.Module):
             n_action_steps=config['action_horizon'],n_obs_steps=config['observation_horizon'],
             num_inference_steps=config['inference_steps'],down_dims=tuple(config['channels']),
             diffusion_step_embed_dim=config['hidden_dim'])
+        if config.get('fp32_action_head',False):protect_output_head(self.model.model.final_conv[-1])
         # Data and actions already normalized using Train-only statistics; avoid double normalization.
         for key in ('rgb','state','action'):
             self.model.normalizer[key]=SingleFieldLinearNormalizer.create_identity()

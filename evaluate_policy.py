@@ -12,15 +12,24 @@ def main():
     p.add_argument('--grid_ids',nargs='+',required=True);p.add_argument('--execution_horizon',type=int,default=8)
     p.add_argument('--max_episode_seconds',type=float,default=60.)
     p.add_argument('--scope',default='development_32')
+    p.add_argument('--runtime_profile',choices=['reference_gpu192','fast_cpu16','fast_cpu32'])
+    p.add_argument('--solver_iterations',type=int,choices=[4,8,16,32,64,96,128,192])
+    p.add_argument('--diagnostic_reference',type=Path)
+    p.add_argument('--diagnostic_seconds',type=float,default=None)
     p.add_argument('--policy_device',default=None,help='Inference device; defaults to simulation --device')
     p.add_argument('--render_device',default=None,help='Optional renderer CUDA device, independent of CPU physics')
-    args=p.parse_args();out=args.output_dir.resolve();out.mkdir(parents=True,exist_ok=False)
+    args=p.parse_args()
+    from simulation_runtime import resolve_runtime
+    args.device,args.solver_iterations=resolve_runtime(args.runtime_profile,args.device,args.solver_iterations)
+    if args.runtime_profile and args.device=='cpu':
+        args.policy_device=args.policy_device or 'cuda:0';args.render_device=args.render_device or 'cuda:0'
+    out=args.output_dir.resolve();out.mkdir(parents=True,exist_ok=False)
     if args.execution_horizon<1 or args.max_episode_seconds<=0:p.error('Invalid horizons')
     if args.scope=='cpu_backend_probe' and not 1<=len(args.grid_ids)<=4:p.error('CPU compatibility probes are limited to1–4 positions')
     args.enable_cameras=True
     report=dict(state='starting',checkpoint=str(args.checkpoint.resolve()),checkpoint_sha256=hashlib.sha256(args.checkpoint.read_bytes()).hexdigest(),
         grid_ids=args.grid_ids,execution_horizon=args.execution_horizon,timeout_s=args.max_episode_seconds,
-        scope=args.scope,rows=[],started_unix_s=time.time())
+        scope=args.scope,runtime_profile=args.runtime_profile,rows=[],started_unix_s=time.time())
     save(out/'status.json',report)
     simulation_device=args.device
     if args.render_device:args.device=args.render_device
@@ -41,6 +50,8 @@ def main():
         for key,value in metadata['environment_config'].items():
             if isinstance(value,(int,float,bool)) or value is None:setattr(cfg,key,value)
             elif isinstance(value,list) and all(isinstance(x,(int,float)) for x in value):setattr(cfg,key,tuple(value))
+        if args.solver_iterations is not None:
+            cfg.SCENE_MIN_POSITION_ITERATIONS=args.solver_iterations;cfg.PEG_POSITION_ITERATIONS=args.solver_iterations
         # Explicit training-era initial condition; expert warning policy is unused.
         joints=metadata['robot_config'].get('initial_joint_positions',{})
         cfg.INITIAL_ARM_JOINT_POSITIONS=tuple(joints[f'joint{i}'] for i in range(1,7)) if joints else None
@@ -54,7 +65,17 @@ def main():
         checks=scene.validate_workpiece_colliders()
         if not all(c['passed'] for c in checks):raise RuntimeError('Collider validation failed')
         low=YamPickInsertEnv(scene,metadata['clearance_mm'],control_period_s=1/round(1/metadata['servo_period_s']),max_episode_seconds=args.max_episode_seconds)
-        env=CartesianYamEnv(low);obs,_=env.reset(reset_mode='simulation')
+        env=CartesianYamEnv(low)
+        if args.runtime_profile and args.runtime_profile.startswith('fast_cpu'):
+            low.include_diagnostics=False;low.lean_step=True;env.capture_servo_trace=False
+        obs,_=env.reset(reset_mode='simulation')
+        reference=None
+        if args.diagnostic_reference:
+            import h5py
+            from PIL import Image
+            with h5py.File(args.diagnostic_reference,'r') as f:
+                reference=dict(tcp=f['obs/ee_pose_base'][:],actions=f['actions/tcp_pose_absolute'][:],rgb0=f['obs/images/rgb'][0])
+            for _ in range(8):cameras.capture(sim,low.global_steps*low.physics_dt,force=True)
         horizon=model.config['model']['observation_horizon'];history=deque(maxlen=horizon)
         rows=[]
         for grid,pos in zip(args.grid_ids,positions):
@@ -62,7 +83,9 @@ def main():
             rows.append(RolloutMetrics(grid,'train' if grid in split['groups']['train'] else 'val',top,scene.hole_radius_m,low.peg_diameter))
         done=np.zeros(len(rows),dtype=bool);chunk=None;index=0
         report.update(state='running',algorithm=model.config['model']['algorithm'],device=args.device,policy_device=str(model.device),render_device=args.render_device or args.device,
-            initial_pose=cfg.INITIAL_POSE_PROFILE,initial_joint_positions=cfg.INITIAL_ARM_JOINT_POSITIONS,physics_hz=round(1/low.physics_dt),servo_hz=round(1/metadata['servo_period_s']),
+            initial_pose=cfg.INITIAL_POSE_PROFILE,initial_joint_positions=cfg.INITIAL_ARM_JOINT_POSITIONS,
+            solver_position_iterations=cfg.SCENE_MIN_POSITION_ITERATIONS,recorded_solver_position_iterations=metadata['environment_config'].get('SCENE_MIN_POSITION_ITERATIONS'),
+            runtime_profile_sha256=hashlib.sha256((cfg.PROJECT_ROOT/'simulation_runtime.py').read_bytes()).hexdigest(),physics_hz=round(1/low.physics_dt),servo_hz=round(1/metadata['servo_period_s']),
             evaluation_source_sha256={name:hashlib.sha256((cfg.PROJECT_ROOT/name).read_bytes()).hexdigest() for name in metadata['source_sha256']},
             training_source_sha256=metadata['source_sha256'],source_match=False)
         report['source_match']=report['evaluation_source_sha256']==report['training_source_sha256']
@@ -74,6 +97,10 @@ def main():
             stamp=time.perf_counter();frames=cameras.capture(sim,low.global_steps*low.physics_dt);charge('camera',stamp)
             stamp=time.perf_counter()
             rgb=np.stack([np.moveaxis(f['rgb'],-1,0) for f in frames]).copy()
+            if reference is not None and tick==0:
+                Image.fromarray(frames[0]['rgb']).save(out/'initial_render.png')
+                Image.fromarray(reference['rgb0']).save(out/'initial_recorded.png')
+                report['initial_rgb_mean_abs_error']=float(np.abs(frames[0]['rgb'].astype(float)-reference['rgb0']).mean())
             if model.config['model'].get('state_representation')=='tcp_rotation6d_opening':
                 from pose_repr import pose8_to_10
                 state=torch.from_numpy(pose8_to_10(torch.cat([obs['ee_pose_base'],obs['gripper_opening']],dim=1).cpu().numpy()))
@@ -92,6 +119,13 @@ def main():
             if done.any():action[done]=torch.cat([obs['ee_pose_base'],obs['gripper_opening']],dim=1).cpu().numpy()[done]
             stamp=time.perf_counter();obs,_,terminated,truncated,info=env.step(torch.from_numpy(action).to(sim.device));charge('environment',stamp)
             poses=obs['privileged']['peg_pose_base'].cpu().numpy()
+            if reference is not None:
+                current=torch.cat([obs['ee_pose_base'],obs['gripper_opening']],dim=1).cpu().numpy()
+                from pose_repr import pose8_to_10
+                normalized=model.normalizer.transform(pose8_to_10(current),'state')
+                j=min(tick,len(reference['actions'])-1)
+                entry=dict(tick=tick,simulation_s=float(obs['episode_time_s'][0]),action=action[0].tolist(),tcp=current[0].tolist(),peg=poses[0].tolist(),normalized_state=normalized[0].tolist(),reference_action=reference['actions'][j].tolist(),reference_tcp=reference['tcp'][min(tick+1,len(reference['tcp'])-1)].tolist())
+                with (out/'diagnostic_trace.jsonl').open('a') as stream:stream.write(json.dumps(entry)+'\n')
             for row,m in enumerate(rows):
                 if done[row]:continue
                 m.update(poses[row],float(obs['episode_time_s'][row]),low.max_radial_violation[row],low.max_bottom_penetration[row])
@@ -100,8 +134,9 @@ def main():
             report.update(policy_tick=tick+1,rows=[m.row for m in rows],summary=summarize([m.row for m in rows]),phase_seconds=phase_seconds,inference_calls=inference_calls,loop_wall_s=time.perf_counter()-loop_start,updated_unix_s=time.time())
             if tick%10==0 or done.all():save(out/'status.json',report)
             if done.all():break
+            if args.diagnostic_seconds is not None and float(obs['episode_time_s'][0])>=args.diagnostic_seconds:break
         for row,m in enumerate(rows):
-            if not done[row]:m.row.update(state='completed',task_success=False,reason='policy_timeout')
+            if not done[row]:m.row.update(state='completed',task_success=False,reason='diagnostic_time_limit' if args.diagnostic_seconds is not None else 'policy_timeout')
         wall=time.perf_counter()-loop_start;simulated=max(float(x) for x in obs['episode_time_s'])
         report.update(loop_wall_s=wall,simulation_s=simulated,realtime_factor=simulated/wall,phase_seconds=phase_seconds,inference_calls=inference_calls)
         report.update(state='completed',rows=[m.row for m in rows],summary=summarize([m.row for m in rows]),finished_unix_s=time.time());save(out/'status.json',report)

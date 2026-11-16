@@ -1,5 +1,5 @@
-"""Bounded queue consumer: explicit training directories, fixed 16 Train + 16 Val."""
-import argparse, fcntl, hashlib, json, os, signal, subprocess, sys, time
+"""Bounded queue consumer: explicit runs, fixed development32 or a requested 1–4 point subset."""
+import argparse, copy, fcntl, hashlib, json, os, signal, subprocess, sys, time
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
@@ -33,6 +33,9 @@ def worker(checkpoint,out,ids,args,stop):
          '--checkpoint',str(checkpoint),'--output_dir',str(out),'--grid_ids',*ids,
          '--max_episode_seconds',str(args.episode_seconds),'--scope',args.scope,
          '--kit_args=--/renderer/multiGpu/enabled=false']
+    cmd.extend(['--execution_horizon',str(getattr(args,'execution_horizon',8))])
+    if getattr(args,'runtime_profile',None):
+        cmd.extend(['--runtime_profile',args.runtime_profile,'--policy_device',args.device,'--render_device',args.device])
     out.parent.mkdir(parents=True,exist_ok=True)
     with out.with_suffix('.log').open('x') as log:
         child=subprocess.Popen(cmd,cwd=ROOT,stdout=log,stderr=subprocess.STDOUT,stdin=subprocess.DEVNULL,start_new_session=True)
@@ -58,13 +61,17 @@ def worker(checkpoint,out,ids,args,stop):
 def process(request,args):
     run=request.parent.parent;r=read(request);split=load_manifest()
     expected=split['groups']['rollout_train']+split['groups']['rollout_val']
+    if r.get('schema')=='yam_rollout_request_v2':
+        expected=r.get('grid_ids',[])
+        if r.get('scope')!='development_subset' or not 1<=len(expected)<=4 or len(set(expected))!=len(expected) or not set(expected)<=set(split['groups']['train']+split['groups']['val']):raise ValueError('Invalid bounded development subset')
     if r.get('grid_ids')!=expected or r.get('split_manifest_sha256')!=digest(split):raise ValueError('Request is not fixed development32 split')
+    args=copy.copy(args);args.scope=r.get('scope',args.scope);args.runtime_profile=r.get('runtime_profile');args.execution_horizon=r.get('execution_horizon',8)
     checkpoint=Path(r['checkpoint']);fingerprint=sha(checkpoint)
     if r.get('checkpoint_sha256',fingerprint)!=fingerprint:raise ValueError('Checkpoint changed since request claim')
     out=run/'rollout_results'/request.stem;stop=run/'STOP_ROLLOUT_REQUESTED'
     r.update(state='running',checkpoint_sha256=fingerprint,runner_pid=os.getpid(),started_unix_s=time.time());save(request,r)
     rows=[]
-    for offset in range(0,32,args.batch_envs):
+    for offset in range(0,len(expected),args.batch_envs):
         ids=expected[offset:offset+args.batch_envs];batch=out/f'batch_{offset//args.batch_envs:02d}'
         existing=sorted(batch.glob('attempt_*/status.json'))
         completed=next((read(p) for p in existing if read(p).get('state')=='completed' and read(p).get('checkpoint_sha256')==fingerprint),None)
@@ -85,7 +92,7 @@ def process(request,args):
             except Exception:
                 if stop.exists() or attempt+1==args.infra_attempts:raise
         else:raise RuntimeError('Infrastructure retry budget exhausted')
-        save(out/'progress.json',dict(state='running',completed=len(rows),total=32,rows=rows))
+        save(out/'progress.json',dict(state='running',completed=len(rows),total=len(expected),rows=rows))
     summary=aggregate(rows,expected)
     result=dict(state='completed',epoch=int(request.stem.split('_')[-1]),checkpoint_sha256=fingerprint,
                 split_manifest_sha256=digest(split),scope=args.scope,rows=rows,summary=summary,finished_unix_s=time.time())
