@@ -1,0 +1,72 @@
+{
+  "state": "completed",
+  "checkpoint": "/workspace/yam_issac_precision_test/outputs/batch8_rollout_v4_c0p50_seed0_20261114_001/dp/checkpoints/epoch_100.pt",
+  "checkpoint_sha256": "ada0709ef407e9218574138763508512d25f5c5d7731e449ba2936fb1172be5b",
+  "execution_horizon": 4,
+  "timeout_s": 32.0,
+  "runtime_profile": "fast_cpu16",
+  "grid_ids": [
+    "r08_c08"
+  ],
+  "rows": [
+    {
+      "grid_id": "r08_c08",
+      "group": "train",
+      "state": "completed",
+      "task_success": false,
+      "lifted": true,
+      "insertion_success": false,
+      "preinsertion": {
+        "valid": false,
+        "time_s": 9.8,
+        "tip_gap_m": -0.009175936925304023,
+        "xy_error_m": null,
+        "tilt_deg": 6.275431461374086,
+        "sampling": "first 30Hz descending crossing of nominal 3mm gap after lift; no stability requirement"
+      },
+      "simulation_s": 32.0,
+      "current_axis_xy_error_m": null,
+      "current_tilt_deg": 89.99999986078724,
+      "current_tip_gap_m": -0.02749999792615168,
+      "current_depth_m": 0.02749999792615168,
+      "geometry_warning": true,
+      "geometry_acceptance_policy": "warning_only",
+      "max_radial_violation_m": 0.2520047742178689,
+      "max_bottom_penetration_m": 2.300315379231716e-05,
+      "reason": "timeout"
+    }
+  ],
+  "summary": {
+    "preinsertion_tilt_mean_deg": null,
+    "timeouts": 1,
+    "completed": 1,
+    "total": 1,
+    "task_successes": 0,
+    "geometry_warnings": 1,
+    "lifted": 1,
+    "insertions": 0,
+    "task_success_rate": 0.0,
+    "preinsertion_valid": 0,
+    "preinsertion_missing": 1,
+    "preinsertion_xy_mean_m": null
+  },
+  "phase_seconds": {
+    "camera": 6.720064193941653,
+    "observation_preparation": 0.4811690701171756,
+    "policy_inference": 9.65605416893959,
+    "environment": 19.56470286846161
+  },
+  "loop_wall_s": 36.86920344736427,
+  "simulation_s": 32.0,
+  "realtime_factor": 0.8679330445987066,
+  "inference_calls": 240,
+  "model_prediction_horizon": 16,
+  "mean_inference_ms": 40.2335590372483,
+  "raw_results": "/workspace/yam_issac_precision_test/temp/dp_final_chunk4_cpu16_20261116_001/rollout",
+  "device": "cpu",
+  "policy_device": "cuda:1",
+  "render_device": "cuda:1",
+  "model_training_epoch": 100,
+  "model_retrained_on_replay_repaired_data": false,
+  "failure_observation": "Lifted at2.7s; travelled past the hole location toward approximately(0.18,0.165)m; peg fell below lifted height at9.767s and reached the table around10.3s."
+}

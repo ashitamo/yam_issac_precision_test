@@ -10,7 +10,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__);AppLauncher.add_app_launcher_args(p)
     p.add_argument('--checkpoint',type=Path,required=True);p.add_argument('--output_dir',type=Path,required=True)
     p.add_argument('--grid_ids',nargs='+',required=True);p.add_argument('--execution_horizon',type=int,default=8)
-    p.add_argument('--max_episode_seconds',type=float,default=60.)
+    p.add_argument('--max_episode_seconds',type=float,default=32.)
     p.add_argument('--scope',default='development_32')
     p.add_argument('--runtime_profile',choices=['reference_gpu192','fast_cpu16','fast_cpu32'])
     p.add_argument('--solver_iterations',type=int,choices=[4,8,16,32,64,96,128,192])

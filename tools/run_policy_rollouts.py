@@ -111,7 +111,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--run_dirs',type=Path,nargs='+',required=True);p.add_argument('--watch',action='store_true')
     p.add_argument('--device',default='cuda:0');p.add_argument('--batch_envs',type=int,default=4)
-    p.add_argument('--min_free_mib',type=int,default=12000);p.add_argument('--episode_seconds',type=float,default=60)
+    p.add_argument('--min_free_mib',type=int,default=12000);p.add_argument('--episode_seconds',type=float,default=32)
     p.add_argument('--worker_timeout',type=float,default=3600);p.add_argument('--infra_attempts',type=int,default=2)
     p.add_argument('--scope',default='development_32');p.add_argument('--wandb',action='store_true');args=p.parse_args()
     if not 1<=args.batch_envs<=4 or args.infra_attempts<1:p.error('Invalid batch/retry bound')
