@@ -23,6 +23,22 @@ def vertical_axis_correction(axis):
     return Rotation.from_rotvec(cross * (np.arctan2(sine, axis[2]) / sine))
 
 
+def insertion_centering_offset(previous, tip, axis, hole_top):
+    """Bounded integral XY correction; leaves insertion Z reference unchanged."""
+    offset=np.asarray(previous,dtype=float).copy()
+    entrance=tip+axis*((hole_top[2]-tip[2])/axis[2])
+    correction=cfg.INSERTION_CENTERING_GAIN*(hole_top[:2]-.5*(entrance[:2]+tip[:2]))
+    correction*=min(1.,cfg.INSERTION_CENTERING_STEP_M/max(np.linalg.norm(correction),1e-12))
+    offset[:2]+=correction
+    offset[:2]*=min(1.,cfg.INSERTION_CENTERING_LIMIT_M/max(np.linalg.norm(offset[:2]),1e-12))
+    return offset
+
+
+def insertion_center_margin(geometry,hole_radius,peg_diameter):
+    clearance=hole_radius-peg_diameter/2
+    return geometry['radial_envelope']<=peg_diameter/2+clearance*cfg.INSERTION_RELEASE_CENTER_FRACTION
+
+
 class GraspValidation:
     """Grasp, lift, transfer, align, and insert a peg with bounded stages."""
 
@@ -43,6 +59,7 @@ class GraspValidation:
             raise ValueError("Shared-observation expert must defer all simulator writes")
         self.robot = robot
         self.peg = peg
+        self.insertion_center_offset = np.zeros(3)
         self.time = 0.0
         self.stage_time = 0.0
         self.stage_index = 0
@@ -279,6 +296,10 @@ class GraspValidation:
                          cfg.PREINSERT_TIP_GAP_M + cfg.INSERTION_COMMAND_DEPTH_M)
             tip_target = self.hole_top + np.array([0.0, 0.0, cfg.PREINSERT_TIP_GAP_M - travel])
             ee_target = tip_target - self.orientation.apply(self.tip_in_ee)
+            if cfg.INSERTION_CENTERING_ENABLED and self.insertion_depth_m > 0 and self.measured_axis[2] > .1:
+                self.insertion_center_offset=insertion_centering_offset(
+                    self.insertion_center_offset,self.measured_tip,self.measured_axis,self.hole_top)
+                ee_target += self.insertion_center_offset
             self.target_q = self.solve_ik(ee_target, warm_start_only=True)
             self.stages[self.stage_index] = (name, ee_target, opening)
             self.last_insertion_ik_time = self.stage_time
@@ -413,6 +434,8 @@ class GraspValidation:
             from env_task import insertion_release_ready
             at_release_pose = (descent_done and insertion_release_ready(geometry, self.hole_radius_m)
                                and error <= cfg.INSERTION_RELEASE_POSITION_TOLERANCE_M)
+            if cfg.INSERTION_CENTERING_ENABLED:
+                at_release_pose = at_release_pose and insertion_center_margin(geometry,self.hole_radius_m,self.peg_diameter)
             self.close_stable_time = self.close_stable_time + dt if at_release_pose else 0.0
             advance = self.close_stable_time >= cfg.INSERTION_VERIFY_HOLD_S
         elif name == "release":

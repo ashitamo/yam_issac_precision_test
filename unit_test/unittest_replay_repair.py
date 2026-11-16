@@ -33,4 +33,27 @@ class ReplayRepairTests(unittest.TestCase):
  def test_resumed_external_worker_is_waited_for_without_duplicate_launch(self):self.scenario()
  def test_completed_worker_with_missing_row_cannot_certify_coverage(self):self.scenario(missing_row=True)
 
+ def test_complete_failed_expert_outcomes_are_preserved_as_task_failures(self):
+  with tempfile.TemporaryDirectory() as directory:
+   out=Path(directory);inv=self.inventory();campaign.save(out/'inventory.json',inv)
+   cases={campaign.key(g['clearance_mm'],c['grid_id']):dict(c,clearance_mm=g['clearance_mm'],state='verified_original',history=[]) for g in inv['groups'] for c in g['cases']}
+   selected=[cases['0.10/r00_c00'],cases['0.10/r00_c01']]
+   for case in selected:case['state']='recollect_running'
+   worker=out/'collector';worker.mkdir();job=dict(id=0,kind='recollect',state='running',cases=selected,clearance_mm=.1,directory=str(worker),lane=0,started_unix_s=0)
+   campaign.save(out/'status.json',dict(pid=999999999,cases=cases,jobs=[job],started_unix_s=0))
+   campaign.save(worker/'collection_summary.json',dict(state='error',error='Some episodes failed',episodes=[dict(grid_id=c['grid_id'],file=f'episode_{i}.hdf5',structure_valid=True,episode_success=False) for i,c in enumerate(selected)]))
+   with patch('sys.argv',['campaign','--output_dir',str(out),'--resume']),patch.object(campaign,'ROOT',out),patch.object(campaign.subprocess,'Popen') as spawn:campaign.main();spawn.assert_not_called()
+   final=json.loads((out/'status.json').read_text());self.assertEqual(final['state'],'needs_engineering_fix');self.assertEqual(final['verified_total'],1154)
+   for name in ('0.10/r00_c00','0.10/r00_c01'):
+    case=final['cases'][name];self.assertEqual(case['state'],'needs_expert_fix');self.assertFalse(case['history'][-1]['episode_success'])
+
+ def test_repair_cannot_recollect_an_already_verified_position(self):
+  with tempfile.TemporaryDirectory() as directory:
+   out=Path(directory);inv=self.inventory();campaign.save(out/'inventory.json',inv)
+   cases={campaign.key(g['clearance_mm'],c['grid_id']):dict(c,clearance_mm=g['clearance_mm'],state='verified_original',history=[]) for g in inv['groups'] for c in g['cases']}
+   original=dict(pid=999999999,cases=cases,jobs=[],started_unix_s=0);campaign.save(out/'status.json',original)
+   with patch('sys.argv',['campaign','--output_dir',str(out),'--resume','--repair_cases','0.10/r00_c00','--repair_reason','diagnosis']),patch.object(campaign,'ROOT',out):
+    with self.assertRaisesRegex(ValueError,'only actual failed'):campaign.main()
+   self.assertEqual(json.loads((out/'status.json').read_text()),original)
+
 if __name__=='__main__':unittest.main()

@@ -35,7 +35,7 @@ def main():
   import torch
   from scipy.spatial.transform import Rotation
   from env_yam import create_simulation,ParallelYamScene,YamPickInsertEnv,CartesianYamEnv,close_simulation
-  from env_task import peg_geometry
+  from env_task import peg_geometry,contact_gate_pass
   np.random.seed(meta['seed']);torch.manual_seed(meta['seed']);start=time.perf_counter()
   sim=create_simulation(a.device);holes=[e['metadata']['initial_state']['privileged']['hole_position_base'] for e in episodes]
   scene=ParallelYamScene(sim,len(cases),request['clearance_mm'],holes);sim.reset()
@@ -54,7 +54,7 @@ def main():
    e=episodes[i];pose=current['privileged']['peg_pose_base'][i].cpu().numpy();tcp=current['ee_pose_base'][i].cpu().numpy()
    metric=peg_geometry(pose[:3],Rotation.from_quat(pose[3:]).apply([0,0,1]),np.array(holes[i])+[0,0,cfg.WORKPIECE_HEIGHT_M],scene.hole_radius_m,low.peg_diameter)
    passed=bool(low.success[i]) and metric['geometry_inside'] and metric['depth']>=cfg.INSERTION_SUCCESS_DEPTH_M
-   results[i]=dict(grid_id=cases[i]['grid_id'],source_file=e['file'],task_success=bool(passed),reason=low.reasons[i] or 'recording_deadline_without_success',recorded_duration_s=e['duration'],final_depth_m=metric['depth'],final_tilt_deg=metric['tilt_deg'],final_axis_error_m=metric['axis_xy_error'],final_tcp=tcp.tolist(),final_peg=pose.tolist(),initial_tcp_error_m=e['initial_tcp_error_m'],geometry_warning=bool(low.max_radial_violation[i]>cfg.CONTACT_RADIAL_TOLERANCE_M) if hasattr(cfg,'CONTACT_RADIAL_TOLERANCE_M') else bool(low.max_radial_violation[i]>5e-5),max_radial_violation_m=float(low.max_radial_violation[i]),max_bottom_penetration_m=float(low.max_bottom_penetration[i]),source_unchanged=Path(e['file']).stat().st_size==e['stat'][0] and Path(e['file']).stat().st_mtime_ns==e['stat'][1])
+   results[i]=dict(grid_id=cases[i]['grid_id'],source_file=e['file'],task_success=bool(passed),reason=low.reasons[i] or 'recording_deadline_without_success',recorded_duration_s=e['duration'],final_depth_m=metric['depth'],final_tilt_deg=metric['tilt_deg'],final_axis_error_m=metric['axis_xy_error'],final_tcp=tcp.tolist(),final_peg=pose.tolist(),initial_tcp_error_m=e['initial_tcp_error_m'],geometry_warning=not contact_gate_pass(float(low.max_radial_violation[i]),float(low.max_bottom_penetration[i])),max_radial_violation_m=float(low.max_radial_violation[i]),max_bottom_penetration_m=float(low.max_bottom_penetration[i]),source_unchanged=Path(e['file']).stat().st_size==e['stat'][0] and Path(e['file']).stat().st_mtime_ns==e['stat'][1])
   def observer(dt,current):
    for i in deadlines.get(low.global_steps-origin,[]):snapshot(i,current)
   total=max(len(e['actions']) for e in episodes)

@@ -83,6 +83,7 @@ def main():
     parser.add_argument('--solver_profile', choices=['baseline', 'precision128', 'precision192', 'low_iter_candidate'], default='baseline')
     parser.add_argument('--runtime_profile',choices=['reference_gpu192','fast_cpu16','fast_cpu32'])
     parser.add_argument('--render_device',default=None)
+    parser.add_argument('--expert_profile',choices=['nominal','centered_insert_v1'],default='nominal')
     parser.add_argument('--replay', action='store_true', help='Extra saved-action replay for validation; not required for every collection.')
     parser.add_argument('--reset_mode', choices=['state', 'simulation'], default='simulation')
     parser.add_argument('--reference_reads', action='store_true', help='Use legacy per-row pose/CPU reads for paired performance comparison.')
@@ -110,6 +111,8 @@ def main():
         from simulation_runtime import resolve_runtime
         args.device,iterations=resolve_runtime(args.runtime_profile,args.device)
         cfg.SCENE_MIN_POSITION_ITERATIONS=iterations;cfg.PEG_POSITION_ITERATIONS=iterations
+    if args.expert_profile=='centered_insert_v1':
+        cfg.INSERTION_CENTERING_ENABLED=True;cfg.INSERTION_COMMAND_DEPTH_M=.0318
     if not any(abs(cfg.PHYSICS_DT_S - 1/hz) < 1e-12 for hz in (240, 480)):
         parser.error('Collector supports 240 or 480 Hz physics only')
     cfg.INITIAL_POSE_PROFILE = args.initial_pose
@@ -124,7 +127,7 @@ def main():
     args.data_dir.mkdir(parents=True, exist_ok=True)
     report = dict(state='starting', split='unassigned', num_envs=args.num_envs,
         grid_ids=grids, requested_episodes=args.num_envs * args.episodes_per_env,
-        physics_hz=round(1/cfg.PHYSICS_DT_S), servo_hz=args.servo_hz, policy_hz=30, solver_profile=args.solver_profile,runtime_profile=args.runtime_profile,render_device=args.render_device,
+        physics_hz=round(1/cfg.PHYSICS_DT_S), servo_hz=args.servo_hz, policy_hz=30, solver_profile=args.solver_profile,runtime_profile=args.runtime_profile,render_device=args.render_device,expert_profile=args.expert_profile,
         replay_requested=args.replay, reference_reads=args.reference_reads, device=args.device,
         reset_mode='batch_barrier_fixed_holes', simulation_reset_mode=args.reset_mode, episodes=[], timing_seconds={})
     def save():
@@ -197,7 +200,7 @@ def main():
         hashes = {name: hashlib.sha256((cfg.PROJECT_ROOT / name).read_bytes()).hexdigest() for name in sources}
         metadata = dict(split='unassigned', seed=0, action_schema=env.ACTION_SCHEMA, reset_mode=args.reset_mode,
             backend='isaaclab-2.1.0_physx_sim-4.5', public_quaternion_order='xyzw', native_quaternion_order='wxyz',
-            device=str(sim.device), solver_profile=args.solver_profile,runtime_profile=args.runtime_profile,render_device=args.render_device,
+            device=str(sim.device), solver_profile=args.solver_profile,runtime_profile=args.runtime_profile,render_device=args.render_device,expert_profile=args.expert_profile,
             robot_config=jsonable(vars(scene.robot.config)),
             physics_dt_s=low.physics_dt, servo_period_s=low.control_period, policy_period_s=env.period,
             clearance_mm=args.clearance_mm, peg_diameter_mm=cfg.HOLE_DIAMETER_MM - 2*args.clearance_mm,

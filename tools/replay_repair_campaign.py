@@ -25,18 +25,25 @@ def alive(pid):
  except (OSError,TypeError):return False
 
 def main():
- p=argparse.ArgumentParser(description=__doc__);p.add_argument('--output_dir',type=Path,required=True);p.add_argument('--batch_envs',type=int,default=128);p.add_argument('--collection_envs',type=int,default=32);p.add_argument('--resume',action='store_true');a=p.parse_args()
- if not 1<=a.batch_envs<=256 or not 1<=a.collection_envs<=64:p.error('Invalid bounded batch size')
+ p=argparse.ArgumentParser(description=__doc__);p.add_argument('--output_dir',type=Path,required=True);p.add_argument('--batch_envs',type=int,default=128);p.add_argument('--collection_envs',type=int,default=32);p.add_argument('--workers',type=int,default=2);p.add_argument('--repair_cases',nargs='+');p.add_argument('--repair_profile',choices=['centered_insert_v1'],default='centered_insert_v1');p.add_argument('--repair_reason');p.add_argument('--resume',action='store_true');a=p.parse_args()
+ if a.repair_cases and (not a.resume or not a.repair_reason):p.error('Repair requires resume and an explicit diagnosis')
+ if not 1<=a.batch_envs<=256 or not 1<=a.collection_envs<=64 or not 1<=a.workers<=4:p.error('Invalid bounded batch size')
  out=a.output_dir.resolve();inventory=read(out/'inventory.json');inventory_keys=validate_inventory(inventory);children={};path=out/'status.json'
  if a.resume:
   s=read(path)
   if not s:raise RuntimeError('Missing campaign checkpoint')
   if set(s['cases'])!=inventory_keys:raise ValueError('Campaign checkpoint differs from original inventory')
   if alive(s.get('pid')):raise RuntimeError('Campaign still active')
-  s.update(pid=os.getpid(),state='running',error=None,batch_envs=a.batch_envs,collection_envs=a.collection_envs);s.pop('traceback',None)
+  s.update(pid=os.getpid(),state='running',error=None,batch_envs=a.batch_envs,collection_envs=a.collection_envs,worker_slots=a.workers);s.pop('traceback',None)
+  for name in a.repair_cases or []:
+   case=s['cases'].get(name)
+   if not case or case['state'] not in ('needs_expert_fix','needs_replay_fix'):raise ValueError('Repair only actual failed cases: '+name)
+   case['history'].append(dict(kind='engineering_repair_requested',profile=a.repair_profile,reason=a.repair_reason,expert_sha256=hashlib.sha256((ROOT/'env_expert.py').read_bytes()).hexdigest(),requested_unix_s=time.time()))
+   case.update(state='recollect_pending',expert_profile=a.repair_profile)
+
  else:
   if path.exists():raise RuntimeError('Use --resume')
-  s=dict(state='running',pid=os.getpid(),started_unix_s=time.time(),batch_envs=a.batch_envs,collection_envs=a.collection_envs,runtime_profile='fast_cpu16',cases={},jobs=[],sources={})
+  s=dict(state='running',pid=os.getpid(),started_unix_s=time.time(),batch_envs=a.batch_envs,collection_envs=a.collection_envs,worker_slots=a.workers,runtime_profile='fast_cpu16',cases={},jobs=[],sources={})
   for g in inventory['groups']:
    for c in g['cases']:s['cases'][key(g['clearance_mm'],c['grid_id'])]=dict(c,clearance_mm=g['clearance_mm'],state='replay_pending',history=[])
   for g in sorted(inventory['groups'],key=lambda g:({.5:0,.1:1,.25:2,1.:3}[g['clearance_mm']],g['contract_sha256'])):
@@ -57,7 +64,7 @@ def main():
    coverage[label]={c['grid_id']:dict(file=c.get('selected_file',c['file']),origin=c['state'],validation=c.get('validation')) for c in rows if c['state'].startswith('verified_')}
   s.update(updated_unix_s=time.time(),by_clearance=counts,verified_total=sum(v['verified'] for v in counts.values()),total=1156,free_disk_gb=shutil.disk_usage(ROOT).free/1e9)
   durations=[j['wall_s']/len(j['cases']) for j in s['jobs'] if j.get('wall_s') and j['kind']=='replay_original']
-  if durations:s['estimated_original_replay_remaining_s']=sum(c['state'] in ('replay_pending','replay_running') for c in s['cases'].values())*sum(durations)/len(durations)/2
+  if durations:s['estimated_original_replay_remaining_s']=sum(c['state'] in ('replay_pending','replay_running') for c in s['cases'].values())*sum(durations)/len(durations)/a.workers
   save(path,s);save(out/'coverage_manifest.json',dict(schema='yam_replay_verified_explicit_sources_v1',runtime_profile='fast_cpu16',datasets=coverage,original_manifest=inventory['source_manifest'],note='Only verified entries published; original labels unchanged; explicit mixed source index, not legacy loader manifest'))
  def make_replay(kind,rows,value):
   import h5py
@@ -90,7 +97,7 @@ def main():
   j.update(directory=str(dest),lane=lane,state='running',started_unix_s=time.time());log=out/'logs'/f'job_{j["id"]:04d}.log';log.parent.mkdir(exist_ok=True)
   grids=[c['grid_id'] for c in j['cases']]
   if j['kind']=='recollect':
-   cmd=[str(ROOT/'tools/python_lab21.sh'),'-u',str(ROOT/'record_expert_data.py'),'--headless','--device','cpu','--runtime_profile','fast_cpu16','--render_device',f'cuda:{lane}','--num_envs',str(len(grids)),'--grid_ids',*grids,'--clearance_mm',str(j['clearance_mm']),'--initial_pose','grid_center','--compression','lzf','--max_wall_seconds','3600','--data_dir',str(dest)]
+   cmd=[str(ROOT/'tools/python_lab21.sh'),'-u',str(ROOT/'record_expert_data.py'),'--headless','--device','cpu','--runtime_profile','fast_cpu16','--expert_profile',j.get('expert_profile','nominal'),'--render_device',f'cuda:{lane%2}','--num_envs',str(len(grids)),'--grid_ids',*grids,'--clearance_mm',str(j['clearance_mm']),'--initial_pose','grid_center','--compression','lzf','--max_wall_seconds','3600','--data_dir',str(dest)]
   else:
    request=out/'requests'/f'job_{j["id"]:04d}.json';save(request,{k:j[k] for k in ('clearance_mm','contract_sha256','cases')})
    cmd=[str(ROOT/'tools/python_lab21.sh'),'-u',str(ROOT/'tools/replay_batch.py'),'--headless','--device','cpu','--solver_iterations','16','--request',str(request),'--output_dir',str(dest)]
@@ -117,18 +124,19 @@ def main():
      if time.time()-j['started_unix_s']>3900 or (j.get('terminal_seen_unix_s') and time.time()-j['terminal_seen_unix_s']>20):
       os.killpg(j['pid'],signal.SIGTERM)
      continue
-    if report.get('state')=='error':raise RuntimeError('Worker error '+str(j['id'])+': '+str(report.get('error')))
+    complete_task_outcomes = j['kind']=='recollect' and {e['grid_id'] for e in report.get('episodes',[]) if e.get('structure_valid')}=={c['grid_id'] for c in j['cases']}
+    if report.get('state')=='error' and not complete_task_outcomes:raise RuntimeError('Worker error '+str(j['id'])+': '+str(report.get('error')))
     ingest(j,report);children.pop(j['id'],None)
    if not stop:
-    for lane in (0,1):
+    for lane in range(a.workers):
      if any(j['state'] in ('running','external_benchmark') and j['lane']==lane for j in s['jobs']):continue
      # Verify repaired episodes promptly while the other lane continues originals.
      queued_replacement=next((j for j in s['jobs'] if j['state']=='queued' and j['kind']=='replay_replacement'),None)
      if queued_replacement:launch(queued_replacement,lane);continue
      pending=[c for c in s['cases'].values() if c['state']=='recollect_pending']
      if pending and (not any(j['state']=='running' and j['kind']=='recollect' for j in s['jobs']) or not any(j['state']=='queued' and j['kind']=='replay_original' for j in s['jobs'])):
-      value=pending[0]['clearance_mm'];cs=[dict(grid_id=c['grid_id'],file=c['file']) for c in pending if c['clearance_mm']==value][:a.collection_envs]
-      j=dict(id=len(s['jobs']),kind='recollect',state='queued',clearance_mm=value,cases=cs);s['jobs'].append(j);launch(j,lane);continue
+      value=pending[0]['clearance_mm'];profile=pending[0].get('expert_profile','nominal');cs=[dict(grid_id=c['grid_id'],file=c['file']) for c in pending if c['clearance_mm']==value and c.get('expert_profile','nominal')==profile][:a.collection_envs]
+      j=dict(id=len(s['jobs']),kind='recollect',state='queued',clearance_mm=value,expert_profile=profile,cases=cs);s['jobs'].append(j);launch(j,lane);continue
      queued=next((j for j in s['jobs'] if j['state']=='queued'),None)
      if queued:launch(queued,lane)
    active=any(j['state'] in ('running','external_benchmark','queued') for j in s['jobs']);pending=any(c['state']=='recollect_pending' for c in s['cases'].values())

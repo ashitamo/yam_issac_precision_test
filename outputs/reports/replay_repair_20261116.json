@@ -1,0 +1,55 @@
+{
+  "state": "completed",
+  "expected": 1156,
+  "verified": 1156,
+  "runtime_profile": "fast_cpu16",
+  "worker_slots": 4,
+  "original_files_unchanged": true,
+  "by_clearance": {
+    "1.00": {
+      "original_retained": 249,
+      "original_replay_failures": 40,
+      "verified_replacements": 40,
+      "verified_total": 289
+    },
+    "0.50": {
+      "original_retained": 239,
+      "original_replay_failures": 50,
+      "verified_replacements": 50,
+      "verified_total": 289
+    },
+    "0.25": {
+      "original_retained": 209,
+      "original_replay_failures": 80,
+      "verified_replacements": 80,
+      "verified_total": 289
+    },
+    "0.10": {
+      "original_retained": 177,
+      "original_replay_failures": 112,
+      "verified_replacements": 112,
+      "verified_total": 289
+    }
+  },
+  "campaign_elapsed_s": 3545.584759235382,
+  "started_unix_s": 1794805718.2861311,
+  "finished_unix_s": 1794809263.8708904,
+  "worker_seconds_by_kind": {
+    "replay_original": 2276.6614032164216,
+    "recollect": 5721.300310611725,
+    "replay_replacement": 764.8687924304977
+  },
+  "expert_failures": 6,
+  "replacement_replay_failures": 10,
+  "coverage_manifest": "/workspace/yam_issac_precision_test/outputs/replay_repair_20261116_001/coverage_manifest.json",
+  "expert_repair_positions": 16,
+  "expert_repair_profiles": [
+    "centered_insert_v1"
+  ],
+  "worker_seconds_timing_scope": "Replay: timed simulation loop. Recollection: process wall including setup/bookkeeping. These overlap and are not additive campaign elapsed time.",
+  "unit_tests_passed": 147,
+  "peak_simultaneous_envs": 448,
+  "fresh_replay_max_tcp_error_m": 6.962678889976814e-05,
+  "fresh_replay_max_peg_error_m": 0.000642851460725069,
+  "note": "Worker times overlap; original GPU192 labels are untouched. Certificate applies to the recorded CPU16 batch contexts, not arbitrary backends."
+}
