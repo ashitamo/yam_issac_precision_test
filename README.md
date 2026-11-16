@@ -358,3 +358,5 @@ data、outputs、validation、archive 的執行結果不進 Git，僅保留部�
 目前長程訓練仍停止；詳細網址／操作見 [WANDB_AND_OUTPUTS](docs/WANDB_AND_OUTPUTS.md)。
 
 2026-11-14: [正式 policy rollout](docs/POLICY_ROLLOUT_V4.md) 已接上。新 batch8 ACT/DP 每10 epochs 評估固定 Train16＋Val16，W&B 分別顯示訓練與 rollout 曲線；`./tools/python_lab21.sh tools/monitor_jobs.py --watch` 可看目前訓練／收錄／rollout進度。四種公差目前皆有289/289成功位置覆蓋。舊權重已依授權刪除；新0.50mm訓練位於 `outputs/batch8_rollout_v4_c0p50_seed0_20261114_001`。
+
+2026-11-16: [validation 時間預算](docs/VALIDATION_BUDGET_V1.md) 已加入 ACT／DP pose 設定。固定512筆 Val 子集與定期全量驗證分開記錄，以累計實測時間控制5%目標；預算、固定取樣及最佳權重狀態支援resume。舊run不改寫，未啟動新長訓練。

@@ -84,6 +84,13 @@ def export(directory,args):
         run.summary.update({'training_state':final.get('state'),'epochs_completed':final.get('epochs_completed',0),
             'global_step':final.get('global_step',last_step),'rollout_status':'not inferred from offline loss'})
         if final.get('best_val_loss') is not None:run.summary['best_val_loss']=final['best_val_loss']
+        if final.get('best_subset_loss') is not None:run.summary['best_subset_loss']=final['best_subset_loss']
+        if final.get('validation_budget'):
+            budget=final['validation_budget']
+            run.summary.update({'validation_fraction':budget['validation_fraction'],
+                'validation_target_fraction':budget['target_fraction'],'last_full_validation_epoch':budget['last_full_epoch'],
+                'final_validation_pending':final.get('final_validation_pending',False),
+                'validation_over_budget':budget['over_budget']})
         run.finish();run=None
         bridge.update(state='synced' if mode=='online' else 'offline_ready',lines=lines,last_global_step=last_step,metrics_sha256=hashlib.sha256(metrics.read_bytes()).hexdigest(),finished_unix_s=time.time());save(manifest,bridge)
         print(json.dumps({'source':relative,'mode':mode,'events':lines,'url':bridge.get('url')},ensure_ascii=False),flush=True)

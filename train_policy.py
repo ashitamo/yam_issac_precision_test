@@ -1,5 +1,6 @@
 """ACT/DP training, held-out validation, versioned checkpoints and exact cursor resume."""
 import argparse
+from bisect import bisect_right
 import copy
 import hashlib
 import json
@@ -11,10 +12,11 @@ import time
 
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader,Subset
 
 from dataset_v2 import AbsoluteTcpDataset,Normalizer
 from grid_splits import DEFAULT_MANIFEST,digest,load_manifest
+from validation_schedule import ValidationBudget,fixed_subset_indices
 from policies import build_policy
 from policies.inference import prepare_batch
 
@@ -33,7 +35,7 @@ def checkpoint_save(path,value):
 
 
 def source_hashes():
-    files=[ROOT/'train_policy.py',ROOT/'dataset_v2.py',ROOT/'grid_splits.py',*sorted((ROOT/'policies').glob('*.py'))]
+    files=[ROOT/'train_policy.py',ROOT/'validation_schedule.py',ROOT/'dataset_v2.py',ROOT/'grid_splits.py',*sorted((ROOT/'policies').glob('*.py'))]
     files += sorted((ROOT/'third_party/act').rglob('*.py')) + sorted((ROOT/'third_party/diffusion_policy/diffusion_policy').rglob('*.py'))
     files += [ROOT/'third_party/policies.lock.json']
     return {str(p.relative_to(ROOT)):hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
@@ -76,21 +78,28 @@ def update_ema(ema,model,decay):
     for target,current in zip(ema.buffers(),model.buffers()):target.copy_(current)
 
 
-def validate(model,loader,device,image_size,seed,max_batches=None):
+def validate(model,loader,device,image_size,seed,max_batches=None,max_seconds=None):
     model.eval();generator=torch.Generator(device=device).manual_seed(seed+100000)
-    totals={};samples=0;batches=0
+    totals={};samples=0;batches=0;start=time.perf_counter();last_batch_seconds=0.
+    iterator=iter(loader)
     with torch.no_grad():
-        for index,batch in enumerate(loader):
-            if max_batches is not None and index>=max_batches:break
+        while batches<len(loader):
+            if max_batches is not None and batches>=max_batches:break
+            remaining=None if max_seconds is None else max_seconds-(time.perf_counter()-start)
+            if remaining is not None and remaining<=max(.001,last_batch_seconds*1.5):break
+            batch_start=time.perf_counter()
+            batch=next(iterator)
             prepared=prepare_batch(batch,device,image_size)
             values=model.loss(prepared,generator=generator)
             size=len(batch['actions']);samples+=size;batches+=1
             for key,value in values.items():
                 if not torch.isfinite(value):raise RuntimeError('Non-finite validation metric: '+key)
                 totals[key]=totals.get(key,0.)+float(value)*size
-    if not samples:raise RuntimeError('Validation loader has no samples')
-    return dict(metrics={key:value/samples for key,value in totals.items()},samples=samples,batches=batches,
-                complete=max_batches is None or max_batches>=len(loader))
+            last_batch_seconds=time.perf_counter()-batch_start
+    del iterator  # Include DataLoader worker teardown in the caller's budget timer.
+    if not samples and max_seconds is None:raise RuntimeError('Validation loader has no samples')
+    return dict(metrics={key:value/samples for key,value in totals.items()} if samples else {},
+                samples=samples,batches=batches,complete=batches==len(loader))
 
 
 def train(args):
@@ -168,6 +177,7 @@ def train(args):
         train_positions=train_data.audit['available_positions'],val_positions=val_data.audit['available_positions'],
         full_coverage=train_data.audit['full_coverage'] and val_data.audit['full_coverage'],
         resume_count=(state.get('resume_count',0)+1 if state else 0))
+    budget=ValidationBudget(options['validation_budget'],state.get('validation_budget') if state else None) if options.get('validation_budget') else None
     writer=None
     before_logger=rng_state(device)
     if not args.no_tensorboard:
@@ -189,6 +199,7 @@ def train(args):
             normalization=normalizer.stats,global_step=global_step,next_epoch=next_epoch,next_batch=next_batch,
             best_val=best,rng=rng_state(device),data_signature=signature,training_source_sha256=frozen_sources,
             collection_metadata=metadata,run_kind=run_kind,resume_count=report['resume_count'])
+        if budget is not None:checkpoint['validation_budget']=budget.state_dict()
         checkpoint['epoch_accumulator']=dict(sums=totals,samples=samples) if next_batch else dict(sums={},samples=0)
         checkpoint_save(path,checkpoint)
     save_epochs=training_epochs(options['epochs'],20)
@@ -197,10 +208,24 @@ def train(args):
     val_loader=DataLoader(val_data,batch_size=options['batch_size'],shuffle=False,num_workers=options['num_workers'],
                           generator=val_generator,pin_memory=device.type=='cuda')
     max_val=2 if args.smoke else args.val_batches
+    subset_loader=None
+    if budget is not None:
+        indices=fixed_subset_indices(val_data.ends,budget.subset_samples,seed+99999)
+        plan=dict(schema='yam_fixed_validation_subset_v1',indices=indices,seed=seed+99999,
+            data_signature=signature,split_manifest_sha256=val_data.audit['split_manifest_sha256'],
+            grid_ids=[val_data.episodes[bisect_right(val_data.ends,i)].grid_id for i in indices])
+        subset_file=output/'validation_subset.json'
+        if subset_file.exists() and json.loads(subset_file.read_text())!=plan:
+            raise ValueError('Validation subset changed; refusing mixed monitoring series')
+        atomic_json(subset_file,plan)
+        subset_loader=DataLoader(Subset(val_data,indices),batch_size=options['batch_size'],shuffle=False,
+            num_workers=options['num_workers'],generator=torch.Generator().manual_seed(seed+99998),pin_memory=device.type=='cuda')
     stopped=False;stop_reason=None;cursor=(epoch_start,batch_start)
     atomic_json(output/'status.json',report)
     try:
         for epoch in range(epoch_start,options['epochs']):
+            if budget is not None and device.type=='cuda':torch.cuda.synchronize(device)
+            training_start=time.perf_counter()
             model.train();generator=torch.Generator().manual_seed(seed+epoch)
             loader=DataLoader(train_data,batch_size=options['batch_size'],shuffle=True,num_workers=options['num_workers'],
                               generator=generator,pin_memory=device.type=='cuda')
@@ -228,11 +253,39 @@ def train(args):
                         learning_rate=optimizer.param_groups[0]['lr'],gradient_norm=float(norm)))
                     report.update(global_step=global_step,epoch_in_progress=epoch+1)
                     atomic_json(output/'status.json',report)
-            validation=validate(ema if ema is not None else model,val_loader,device,options['image_size'],seed,max_val)
-            event('val',dict(epoch=epoch+1,**validation['metrics'],samples=validation['samples'],complete=validation['complete'],epoch_complete=not stopped))
+            if budget is None:
+                validation=validate(ema if ema is not None else model,val_loader,device,options['image_size'],seed,max_val)
+                event('val',dict(epoch=epoch+1,**validation['metrics'],samples=validation['samples'],complete=validation['complete'],epoch_complete=not stopped))
+                if (not stopped or run_kind=='smoke') and validation['metrics']['loss']<best:
+                    best=validation['metrics']['loss'];save(*cursor,path=output/'checkpoints/best_val.pt')
+            else:
+                if device.type=='cuda':torch.cuda.synchronize(device)
+                budget.training_seconds+=time.perf_counter()-training_start
+                kind,reason=budget.plan(epoch+1,options['epochs'],len(val_data)) if not stopped else ('skip','training_interrupted')
+                if kind=='subset' and len(subset_loader.dataset)==len(val_data):
+                    kind,reason='full','subset_covers_full_dataset'
+                validation=dict(metrics={},samples=0,batches=0,complete=False,kind=kind,reason=reason)
+                if kind!='skip':
+                    available=budget.credit;validation_start=time.perf_counter()
+                    validation=validate(ema if ema is not None else model,val_loader if kind=='full' else subset_loader,
+                        device,options['image_size'],seed,max_val,max_seconds=available)
+                    if device.type=='cuda':torch.cuda.synchronize(device)
+                    seconds=time.perf_counter()-validation_start
+                    loader_complete=validation['complete'];complete=kind=='full' and loader_complete
+                    validation.update(kind=kind,reason=reason,loader_complete=loader_complete,complete=complete,wall_seconds=seconds)
+                    budget.record(seconds,validation['samples'],full_complete=complete,epoch=epoch+1)
+                    event_kind='val_full' if complete else ('val_full_partial' if kind=='full' else 'val_subset')
+                    event(event_kind,dict(epoch=epoch+1,**validation['metrics'],samples=validation['samples'],
+                        complete=complete,loader_complete=loader_complete,wall_seconds=seconds))
+                    loss=validation['metrics'].get('loss')
+                    if loss is not None and complete and loss<best:
+                        best=loss;save(*cursor,path=output/'checkpoints/best_val.pt')
+                    if loss is not None and kind=='subset' and loader_complete and loss<budget.best_subset_loss:
+                        budget.best_subset_loss=loss;save(*cursor,path=output/'checkpoints/best_subset.pt')
+                else:event('val_skipped',dict(epoch=epoch+1,reason=reason))
+                report.update(validation_budget=budget.summary(),best_subset_loss=budget.best_subset_loss if math.isfinite(budget.best_subset_loss) else None)
+                event('validation_budget',dict(epoch=epoch+1,**budget.summary()))
             if samples:event('epoch_train',dict(epoch=epoch+1,**{k:v/samples for k,v in totals.items()},samples=samples,epoch_complete=not stopped))
-            if (not stopped or run_kind=='smoke') and validation['metrics']['loss']<best:
-                best=validation['metrics']['loss'];save(*cursor,path=output/'checkpoints/best_val.pt')
             save(*cursor)
             if not stopped:
                 report['epochs_completed']=epoch+1
@@ -253,10 +306,13 @@ def train(args):
                             if options.get('rollout_wandb',False):command.append('--wandb')
                             with (output/'rollout_runner.log').open('a') as log:
                                 subprocess.Popen(command,cwd=ROOT,stdout=log,stderr=subprocess.STDOUT,stdin=subprocess.DEVNULL,start_new_session=True)
-            report.update(global_step=global_step,best_val_loss=best,last_validation=validation,
+            report.update(global_step=global_step,best_val_loss=best if math.isfinite(best) else None,last_validation=validation,
                           next_epoch=cursor[0],next_batch=cursor[1])
             atomic_json(output/'status.json',report)
             if stopped:break
+        if budget is not None:
+            report['final_full_validation_completed']=budget.last_full_epoch==options['epochs']
+            report['final_validation_pending']=not stopped and budget.last_full_epoch!=options['epochs']
         report.update(state='completed_smoke' if stopped and stop_reason=='max_steps' else ('stopped' if stopped else 'completed'),
                       global_step=global_step,stop_reason=stop_reason,checkpoint=str(latest))
         atomic_json(output/'status.json',report)
