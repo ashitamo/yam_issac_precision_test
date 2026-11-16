@@ -1,0 +1,201 @@
+{
+  "state": "completed",
+  "checkpoint": "/workspace/yam_issac_precision_test/outputs/batch8_rollout_v4_c0p50_seed0_20261114_001/dp/checkpoints/epoch_100.pt",
+  "checkpoint_sha256": "ada0709ef407e9218574138763508512d25f5c5d7731e449ba2936fb1172be5b",
+  "execution_horizon": 4,
+  "timeout_s": 32.0,
+  "runtime_profile": "fast_cpu16",
+  "device": "cpu",
+  "policy_device": "cuda:1",
+  "render_device": "cuda:1",
+  "grid_ids": [
+    "r00_c00",
+    "r05_c06",
+    "r16_c16"
+  ],
+  "rows": [
+    {
+      "grid_id": "r00_c00",
+      "group": "train",
+      "state": "completed",
+      "task_success": false,
+      "lifted": true,
+      "insertion_success": false,
+      "preinsertion": {
+        "valid": true,
+        "time_s": 9.933333333333334,
+        "tip_gap_m": 0.002996982999061912,
+        "xy_error_m": 0.0013717175088624881,
+        "tilt_deg": 0.021894535094265147,
+        "sampling": "first 30Hz descending crossing of nominal 3mm gap after lift; no stability requirement"
+      },
+      "simulation_s": 32.0,
+      "current_axis_xy_error_m": 0.004745263278757123,
+      "current_tilt_deg": 0.876840224703636,
+      "current_tip_gap_m": 0.0016286218663157243,
+      "current_depth_m": 0.0,
+      "geometry_warning": true,
+      "geometry_acceptance_policy": "warning_only",
+      "max_radial_violation_m": 0.003910950429173127,
+      "max_bottom_penetration_m": 0.0,
+      "reason": "timeout"
+    },
+    {
+      "grid_id": "r05_c06",
+      "group": "val",
+      "state": "completed",
+      "task_success": false,
+      "lifted": true,
+      "insertion_success": true,
+      "preinsertion": {
+        "valid": true,
+        "time_s": 9.233333333333333,
+        "tip_gap_m": 0.002473097939517381,
+        "xy_error_m": 0.0022977933713310542,
+        "tilt_deg": 0.055647194594786877,
+        "sampling": "first 30Hz descending crossing of nominal 3mm gap after lift; no stability requirement"
+      },
+      "simulation_s": 32.0,
+      "current_axis_xy_error_m": 0.0004913144216080313,
+      "current_tilt_deg": 0.00011776197424305445,
+      "current_tip_gap_m": -0.03199999403948272,
+      "current_depth_m": 0.03199999403948272,
+      "geometry_warning": true,
+      "geometry_acceptance_policy": "warning_only",
+      "max_radial_violation_m": 0.001799487275859297,
+      "max_bottom_penetration_m": 3.446360419344015e-06,
+      "reason": "timeout"
+    },
+    {
+      "grid_id": "r16_c16",
+      "group": "train",
+      "state": "completed",
+      "task_success": false,
+      "lifted": true,
+      "insertion_success": false,
+      "preinsertion": {
+        "valid": true,
+        "time_s": 11.766666666666666,
+        "tip_gap_m": 0.002426426582697247,
+        "xy_error_m": 0.009343054102672723,
+        "tilt_deg": 0.05343225546012396,
+        "sampling": "first 30Hz descending crossing of nominal 3mm gap after lift; no stability requirement"
+      },
+      "simulation_s": 32.0,
+      "current_axis_xy_error_m": 0.021895763890842985,
+      "current_tilt_deg": 3.400300596069889,
+      "current_tip_gap_m": 0.011549872945976258,
+      "current_depth_m": 0.0,
+      "geometry_warning": false,
+      "geometry_acceptance_policy": "warning_only",
+      "max_radial_violation_m": 0.0,
+      "max_bottom_penetration_m": 0.0,
+      "reason": "timeout"
+    }
+  ],
+  "summary": {
+    "preinsertion_tilt_mean_deg": 0.04365799504972533,
+    "timeouts": 3,
+    "completed": 3,
+    "total": 3,
+    "task_successes": 0,
+    "geometry_warnings": 2,
+    "lifted": 3,
+    "insertions": 1,
+    "task_success_rate": 0.0,
+    "preinsertion_valid": 3,
+    "preinsertion_missing": 0,
+    "preinsertion_xy_mean_m": 0.004337521660955422
+  },
+  "phase_seconds": {
+    "camera": 21.00061002280563,
+    "observation_preparation": 1.2323518889024854,
+    "policy_inference": 10.377106466330588,
+    "video": 6.783822111785412,
+    "environment": 27.953292693011463
+  },
+  "loop_wall_s": 68.14628811366856,
+  "simulation_s": 32.0,
+  "inference_calls": 240,
+  "videos": [
+    {
+      "grid_id": "r00_c00",
+      "file": "/workspace/yam_issac_precision_test/outputs/policy_videos/dp_chunk4_threepoints_20261116_001/r00_c00_overview_wrist.mp4",
+      "frames": 961,
+      "fps": 30,
+      "layout": "overview_left_wrist_RGB_right",
+      "playback": "simulation_time"
+    },
+    {
+      "grid_id": "r05_c06",
+      "file": "/workspace/yam_issac_precision_test/outputs/policy_videos/dp_chunk4_threepoints_20261116_001/r05_c06_overview_wrist.mp4",
+      "frames": 961,
+      "fps": 30,
+      "layout": "overview_left_wrist_RGB_right",
+      "playback": "simulation_time"
+    },
+    {
+      "grid_id": "r16_c16",
+      "file": "/workspace/yam_issac_precision_test/outputs/policy_videos/dp_chunk4_threepoints_20261116_001/r16_c16_overview_wrist.mp4",
+      "frames": 961,
+      "fps": 30,
+      "layout": "overview_left_wrist_RGB_right",
+      "playback": "simulation_time"
+    }
+  ],
+  "parallel_envs": 3,
+  "clearance_mm": 0.5,
+  "model_prediction_horizon": 16,
+  "model_training_epoch": 100,
+  "video_audit": [
+    {
+      "grid_id": "r00_c00",
+      "file": "/workspace/yam_issac_precision_test/outputs/policy_videos/dp_chunk4_threepoints_20261116_001/r00_c00_overview_wrist.mp4",
+      "fps": 30.0,
+      "frames": 961,
+      "duration_s": 32.03333333333333,
+      "bytes": 727879,
+      "resolution": [
+        1280,
+        360
+      ]
+    },
+    {
+      "grid_id": "r05_c06",
+      "file": "/workspace/yam_issac_precision_test/outputs/policy_videos/dp_chunk4_threepoints_20261116_001/r05_c06_overview_wrist.mp4",
+      "fps": 30.0,
+      "frames": 961,
+      "duration_s": 32.03333333333333,
+      "bytes": 877945,
+      "resolution": [
+        1280,
+        360
+      ]
+    },
+    {
+      "grid_id": "r16_c16",
+      "file": "/workspace/yam_issac_precision_test/outputs/policy_videos/dp_chunk4_threepoints_20261116_001/r16_c16_overview_wrist.mp4",
+      "fps": 30.0,
+      "frames": 961,
+      "duration_s": 32.03333333333333,
+      "bytes": 761992,
+      "resolution": [
+        1280,
+        360
+      ]
+    }
+  ],
+  "raw_results": "/workspace/yam_issac_precision_test/temp/dp_chunk4_threepoints_video_20261116_001/rollout",
+  "final_gripper_opening_mm": {
+    "r00_c00": 8.998896926641464,
+    "r05_c06": 8.05475190281868,
+    "r16_c16": 9.002435952425003
+  },
+  "release_required_opening_mm": 59.5,
+  "interpretation": {
+    "r00_c00": "No completed insertion.",
+    "r05_c06": "Reached about32mm depth and remained at the bottom; gripper opening did not reach current release requirement, so formal task_success is false.",
+    "r16_c16": "Alignment error remained large; no completed insertion."
+  },
+  "algorithm": "dp"
+}

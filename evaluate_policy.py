@@ -16,6 +16,8 @@ def main():
     p.add_argument('--solver_iterations',type=int,choices=[4,8,16,32,64,96,128,192])
     p.add_argument('--diagnostic_reference',type=Path)
     p.add_argument('--diagnostic_seconds',type=float,default=None)
+    p.add_argument('--record_video',action='store_true')
+    p.add_argument('--video_dir',type=Path)
     p.add_argument('--policy_device',default=None,help='Inference device; defaults to simulation --device')
     p.add_argument('--render_device',default=None,help='Optional renderer CUDA device, independent of CPU physics')
     args=p.parse_args()
@@ -34,6 +36,7 @@ def main():
     simulation_device=args.device
     if args.render_device:args.device=args.render_device
     launcher=AppLauncher(args);args.device=simulation_device
+    video=None
     try:
         import numpy as np
         import torch
@@ -61,7 +64,12 @@ def main():
         positions=[get_grid_point(g)['hole_position_m'] for g in args.grid_ids]
         sim=create_simulation(args.device);light=sim_utils.DomeLightCfg(intensity=cfg.LIGHT_INTENSITY);light.func('/World/Light',light)
         scene=ParallelYamScene(sim,len(positions),metadata['clearance_mm'],positions)
-        cameras=WristCameraBatch([path+'/YAM/Geometry/world/base' for path in scene.scene.env_prim_paths]);sim.reset()
+        cameras=WristCameraBatch([path+'/YAM/Geometry/world/base' for path in scene.scene.env_prim_paths])
+        overview=None
+        if args.record_video or args.video_dir:
+            from rollout_video import OverviewCamera,RolloutVideoRecorder
+            overview=OverviewCamera(scene)
+        sim.reset()
         checks=scene.validate_workpiece_colliders()
         if not all(c['passed'] for c in checks):raise RuntimeError('Collider validation failed')
         low=YamPickInsertEnv(scene,metadata['clearance_mm'],control_period_s=1/round(1/metadata['servo_period_s']),max_episode_seconds=args.max_episode_seconds)
@@ -69,6 +77,11 @@ def main():
         if args.runtime_profile and args.runtime_profile.startswith('fast_cpu'):
             low.include_diagnostics=False;low.lean_step=True;env.capture_servo_trace=False
         obs,_=env.reset(reset_mode='simulation')
+        if overview is not None:
+            overview.initialize_view()
+            for _ in range(8):
+                cameras.capture(sim,low.global_steps*low.physics_dt,force=True);overview.capture(low.global_steps*low.physics_dt)
+            video=RolloutVideoRecorder(args.video_dir or out/'videos',args.grid_ids,args.execution_horizon,algorithm=model.config['model']['algorithm'])
         reference=None
         if args.diagnostic_reference:
             import h5py
@@ -117,6 +130,9 @@ def main():
                     done[row]=True;rows[row].row.update(state='completed',task_success=False,reason='invalid_policy_action')
             action=chunk[:,index].copy();index+=1
             if done.any():action[done]=torch.cat([obs['ee_pose_base'],obs['gripper_opening']],dim=1).cpu().numpy()[done]
+            if video is not None:
+                stamp=time.perf_counter();wide=overview.capture(low.global_steps*low.physics_dt)
+                video.append(wide,np.stack([f['rgb'] for f in frames]),obs['episode_time_s'].cpu().numpy(),action[:,7],done);charge('video',stamp)
             stamp=time.perf_counter();obs,_,terminated,truncated,info=env.step(torch.from_numpy(action).to(sim.device));charge('environment',stamp)
             poses=obs['privileged']['peg_pose_base'].cpu().numpy()
             if reference is not None:
@@ -126,6 +142,9 @@ def main():
                 j=min(tick,len(reference['actions'])-1)
                 entry=dict(tick=tick,simulation_s=float(obs['episode_time_s'][0]),action=action[0].tolist(),tcp=current[0].tolist(),peg=poses[0].tolist(),normalized_state=normalized[0].tolist(),reference_action=reference['actions'][j].tolist(),reference_tcp=reference['tcp'][min(tick+1,len(reference['tcp'])-1)].tolist())
                 with (out/'diagnostic_trace.jsonl').open('a') as stream:stream.write(json.dumps(entry)+'\n')
+            if video is not None:
+                trace=dict(tick=tick,simulation_s=obs['episode_time_s'].cpu().tolist(),actions=action.tolist(),tcp=obs['ee_pose_base'].cpu().tolist(),opening=obs['gripper_opening'].cpu().tolist(),peg=poses.tolist())
+                with (out/'video_trace.jsonl').open('a') as stream:stream.write(json.dumps(trace)+'\n')
             for row,m in enumerate(rows):
                 if done[row]:continue
                 m.update(poses[row],float(obs['episode_time_s'][row]),low.max_radial_violation[row],low.max_bottom_penetration[row])
@@ -137,6 +156,9 @@ def main():
             if args.diagnostic_seconds is not None and float(obs['episode_time_s'][0])>=args.diagnostic_seconds:break
         for row,m in enumerate(rows):
             if not done[row]:m.row.update(state='completed',task_success=False,reason='diagnostic_time_limit' if args.diagnostic_seconds is not None else 'policy_timeout')
+        if video is not None:
+            frames=cameras.capture(sim,low.global_steps*low.physics_dt);wide=overview.capture(low.global_steps*low.physics_dt)
+            video.append(wide,np.stack([f['rgb'] for f in frames]),obs['episode_time_s'].cpu().numpy(),action[:,7],np.ones(len(rows),dtype=bool));video.close();report['videos']=video.metadata()
         wall=time.perf_counter()-loop_start;simulated=max(float(x) for x in obs['episode_time_s'])
         report.update(loop_wall_s=wall,simulation_s=simulated,realtime_factor=simulated/wall,phase_seconds=phase_seconds,inference_calls=inference_calls)
         report.update(state='completed',rows=[m.row for m in rows],summary=summarize([m.row for m in rows]),finished_unix_s=time.time());save(out/'status.json',report)
@@ -144,6 +166,7 @@ def main():
         report.update(state='stopped' if isinstance(error,InterruptedError) else 'error',error=str(error),traceback=traceback.format_exc(),updated_unix_s=time.time());save(out/'status.json',report)
         raise
     finally:
+        if video is not None:video.close()
         from env_yam import close_simulation
         close_simulation(launcher.app)
 if __name__=='__main__':main()
