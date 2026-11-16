@@ -2,14 +2,70 @@
 
 > 此分支：`compat/isaaclab-2.1`，目標為 **Isaac Lab 2.1.0 + Isaac Sim 4.5.0 + Python 3.10**。
 > 原 Isaac Sim 6 版本保留在 `main`（分支起點 `d234683`）。
-> 已在 Windows／RTX 3060 原生啟動，驗證 reset、Jacobian、Cartesian IK、RGB-D 收錄與 action 回播。
-> **完整成功驗收尚未通過**：中心點原始回合接觸幾何超界約 0.23 mm，大於 0.05 mm；Ubuntu 550 驅動仍未驗證。
+> Ubuntu 22.04.5／550.144.03／4090×2 已完成原生啟動、reset、Jacobian、RGB-D 與雙程序小批驗證。
+> 主要動作已改為 **8 維絕對 TCP pose＋開口**；官方 simulation reset、V2 recorder 與 TCP／joint 兩層回播已實作。
+> 新版四公差驗證結果見 [Absolute TCP V2 報告](docs/ABSOLUTE_TCP_V2_VALIDATION.md)；舊 delta 回合保留原結果。
+> 四公差各原始4/4、完整process reset後TCP回播4/4；這批位置／姿態差皆0。同程序0.10mm仍3/4，另外保留診斷。
 > 下方既有收集統計與效能數字屬於 main，不代表本分支已完成原生驗證。
 
 YAM 夾取白色 peg，搬運至黑色工件並插入、開爪，最後確認 peg 落底。
 目前可開啟環境、執行 scripted expert，以及**多環境 RGB-D 收集與可選 action 回播**。
-已提供四種公差的 17×17 全網格批次收集；正式資料分割與 learned policy 訓練尚未完成。
+已提供四種公差的 17×17 全網格批次收集；交錯分割與共用 loader 已完成；官方 ACT／DP 的訓練入口已接通，正式訓練與閉迴路評估仍待執行。
 接手專案、Ubuntu 遷移、版本與中斷資料處理請先讀 [HANDOVER.md](HANDOVER.md)。
+
+新版使用 **TGS 192/4（含 velocity iteration 上限 4）、5 mm/s 插入與漸進開爪**；
+物理480Hz、servo240Hz，scene／peg啟用連續碰撞偵測（CCD）。
+arm PD 400/40、重力補償與總力矩上限 10 Nm 保留，幾何門檻仍為 0.050 mm。
+契約見 [Absolute TCP](docs/CARTESIAN_ACTION_CONTRACT.md) 與 [V2 schema](docs/DATASET_SCHEMA_V2.md)。
+舊版 64/4 delta 結果見 [歷史 Ubuntu 報告](docs/UBUNTU_LAB21_VALIDATION.md)；下方 main 歷史數據不能視為新版證據。
+
+### 官方 policy 與收資料
+
+ACT／DP 使用官方 Git checkout 和固定 commit，僅做 YAM 介面適配；見 [訓練說明](docs/TRAINING_V1.md)。
+0.50 mm 已啟動交錯網格收錄，container 中斷後從完整 checkpoint 續收；即時進度見
+`data/c0p50_checkerboard_20261113_001/status.json`，操作見 [收錄說明](docs/COLLECTION_V1.md)。
+
+### 本機 `/workspace` 的執行方式
+
+此機已有 standalone Isaac Sim 4.5，不必另 clone Lab。使用工作區隔離啟動器：
+
+```bash
+cd /workspace/yam_issac_precision_test
+./tools/python_lab21.sh -B -m unittest discover -s unit_test -p 'unittest_*.py' -q
+./tools/python_lab21.sh -u run_environment.py --headless --device cuda:0 --max_steps 120 \
+  --output_dir outputs/new_camera --camera_snapshot outputs/new_camera/rgb.png
+```
+
+設定、重建及既有映像 pip 相依限制見 [本機 runtime](docs/UBUNTU_LAB21_RUNTIME.md)。
+目前沒有 DISPLAY，已驗證的是 headless Vulkan。
+
+正式精密驗收使用完整程序reset：收錄子程序退出後，再開新程序回播。
+新收錄範例（data_dir、output_dir請用新路徑）：
+
+```bash
+./tools/python_lab21.sh -u validate_absolute_tcp.py --device cuda:0 \
+  --clearance_mm 0.10 --data_dir data/new_absolute_c0p10 \
+  --output_dir outputs/new_absolute_c0p10
+./tools/python_lab21.sh -u test_replay_dataset.py --headless --device cuda:1 \
+  --data_dir data/absolute_v2_c0p10_final_006 --output_dir outputs/new_joint_replay \
+  --command_mode joint --reset_mode fresh \
+  --kit_args='--/renderer/multiGpu/enabled=false'
+```
+
+工具要求來源 fingerprint 一致，不改寫原 HDF5／manifest；`--batch_id` 預設 0。
+通過獨立回播不會改寫原程序 summary 的失敗結果。
+`simulation` 為官方全場景 STOP／PLAY reset；`state` 僅作局部 reset／對照，`fresh` 為全新程序回播。
+同程序0.10mm仍有未通過紀錄；正式入口使用上述process reset，並將同程序結果另外列為診斷。
+驗證既有完整資料可加 `validate_absolute_tcp.py --existing`，不改寫原HDF5／summary。
+
+### 分割與ACT／DP資料讀取
+
+位置已固定為[checkerboard v1](splits/checkerboard_v1/manifest.json)：Train145、Val144，中央為Train；
+development rollout各16點，最終評估全部289點。見[位置圖](splits/checkerboard_v1/grid_split.png)。
+共用`dataset_v2.AbsoluteTcpDataset`提供RGB／q6／開口、8維absolute TCP、時間對齊、horizon／padding masks與Train-only normalization。
+可讀worker episodes或campaign cases；正式預設要求全位置覆蓋，小批須明確`--allow_partial`。
+現有0.50mm小批只有4個Train位置，Val仍無資料；模型訓練pipeline尚未啟動。
+完整API、可執行smoke與資料限制見[分割／loader說明](docs/SPLITS_AND_LOADER_V1.md)。
 
 ## 1. 準備執行環境
 
@@ -156,14 +212,15 @@ python -u .\record_expert_data.py --headless --num_envs 4 --grid_ids r08_c08 r00
 | `--episodes_per_env` | 各列固定孔位重複次數；預設 1 |
 | `--clearance_mm` | 單側徑向間隙，預設 0.5 |
 | `--servo_hz` | 60／120／240 Hz，預設仍為 240；低頻是比較選項，不代表所有位置均已驗證 |
-| `--solver_profile` | 預設 baseline（64/16）；low_iter_candidate（16/4）只允許 0.50 mm |
+| `--solver_profile` | 預設 baseline（192/4，velocity 上限4）；另有precision128／precision192；low_iter_candidate（16/4）只允許0.50mm |
+| `--reset_mode` | 預設simulation（官方全場景reset）；state為局部狀態reset／對照 |
 | `--profile` | 額外量測整體 SimulationContext.step，摘要中的巢狀時間不可直接相加；舊版不分開量 simulate／fetch |
-| `--replay` | 額外重播每批保存的 action，檢查成功與 TCP 差異 |
+| `--replay` | 同程序診斷回播；正式精密驗收使用validate_absolute_tcp.py的fresh-process reset |
 | `--data_dir` | 必須是新的空資料夾，不覆寫或續寫已有 dataset |
 | `--max_wall_seconds` | 收集迴圈（含可選回播）的總時間上限，預設 3600 s |
 | `--reference_reads` | 效能比較用舊逐列讀取路徑，日常不要加 |
 
-policy 與相機保持 30 Hz、物理保持 240 Hz；使用 fast expert。
+policy 與相機保持 30 Hz、物理480Hz；使用 fast expert。
 相機用單一原生批次 view，所有列共用一次 render；CPU expert 資料按 dtype
 打包傳輸，HDF5 使用 LZF 壓縮／分塊寫入。重力補償與 joint 目標按 servo 頻率
 更新並保持，PhysX drive 仍每物理步運作，力矩預算與成功門檻未放寬。
@@ -177,7 +234,7 @@ LZF 為無損，但檔案可能大於先前 gzip pilot。CPU backend 在此次 l
 失敗，不建議用於收集；目前通過的是 CUDA 路徑，8／16 環境尚未實測。
 
 目前採固定孔位、整批結束後 barrier reset；不是逐列異步重派新孔位。
-固定孔位入口以外，已新增下節的 `--all_grid` 跨批次排程；**正式 split manifests 尚未完成**。
+固定孔位入口以外，已新增下節的`--all_grid`跨批次排程；位置分割已固定為[splits/checkerboard_v1](splits/checkerboard_v1/manifest.json)。
 不要把單個 grid ID 的重複回合視為不同位置或獨立資料多樣性。1.0／0.25／0.1 mm 可選，
 不代表已完成所有 clearance 的動態驗證。
 正式跨 clearance 實驗前應固定共同通過的數值設定，不可直接混用 0.50 mm 快版
@@ -214,7 +271,7 @@ python -u record_expert_data.py --all_grid --num_envs 4 \
 ```
 
 共 1,156 回合，四種公差交錯收集，每位置一回合。統一 baseline：物理／servo
-240 Hz、policy／相機 30 Hz、64/16 求解器、無損 gzip，不自動加額外回播。
+480／240 Hz、policy／相機 30 Hz、192/4 求解器與CCD、V2絕對TCP、無損 gzip，不自動加額外回播。
 每批建立新 simulator 處理不同靜態孔位，保留成功與失敗，不只保存成功樣本。
 
 - `status.json`：即時完成／失敗／待收數與預估時間；須檢查更新時間，不能只看 running。
@@ -288,9 +345,16 @@ data、outputs、validation、archive 的執行結果不進 Git，僅保留部�
 - [程式用途與共用介面](docs/CODE_MAP.md)
 - [詳細交接／Ubuntu 遷移](HANDOVER.md)
 - [Cartesian action 定義](docs/CARTESIAN_ACTION_CONTRACT.md)
-- [HDF5 資料格式](docs/DATASET_SCHEMA_V1.md)
+- [HDF5 V2 資料格式](docs/DATASET_SCHEMA_V2.md)（[歷史V1](docs/DATASET_SCHEMA_V1.md)）
 - [原始實驗規劃](docs/Isaac_Lab_Pick_and_Insert_Experiment_Plan_V1.3.md)
 
 其餘 `docs/*VALIDATION.md`、precision／profiling 文件是指定版本的驗證紀錄，
-不是日常操作前必讀文件。跨批次孔位排程已實作；尚未完成正式 grid split、ACT／DP、
-全網格收集／動態驗收、Ubuntu 實測、雙 GPU 分片及 Cartesian torque impedance control。
+不是日常操作前必讀文件。跨批次孔位排程、位置split與共用V2 loader已實作；尚未完成ACT／DP模型training pipeline、
+全網格收集／動態驗收、正式雙 GPU campaign 分片及 Cartesian torque impedance control。
+
+
+2026-11-14：W&B六個重要run已上雲並讀回驗證；smoke／暫緩產物移至temp，outputs保留重要結果。
+原7個失敗grid均已有成功新回合，替換表獨立保存，沒有重收整張網格或改舊標籤。
+目前長程訓練仍停止；詳細網址／操作見 [WANDB_AND_OUTPUTS](docs/WANDB_AND_OUTPUTS.md)。
+
+2026-11-14: [正式 policy rollout](docs/POLICY_ROLLOUT_V4.md) 已接上。新 batch8 ACT/DP 每10 epochs 評估固定 Train16＋Val16，W&B 分別顯示訓練與 rollout 曲線；`./tools/python_lab21.sh tools/monitor_jobs.py --watch` 可看目前訓練／收錄／rollout進度。四種公差目前皆有289/289成功位置覆蓋。舊權重已依授權刪除；新0.50mm訓練位於 `outputs/batch8_rollout_v4_c0p50_seed0_20261114_001`。

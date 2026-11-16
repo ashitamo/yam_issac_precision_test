@@ -29,6 +29,14 @@ def write_json(path, value):
     temporary.replace(path)
 
 
+def replay_entries_by_env(entries, num_envs):
+    """Completion order is independent of the simulator's fixed row order."""
+    ordered = sorted(entries, key=lambda entry: entry['env_id'])
+    if [entry['env_id'] for entry in ordered] != list(range(num_envs)):
+        raise ValueError('Replay requires exactly one episode per environment row')
+    return ordered
+
+
 def audit_episode(path):
     """Audit every timestamp and save small previews; never infer success from filename."""
     import h5py
@@ -36,7 +44,10 @@ def audit_episode(path):
     from PIL import Image
     with h5py.File(path, 'r') as file:
         t = file['time/observation_s'][:]
-        count = len(file['actions/cartesian'])
+        action_key = 'actions/tcp_pose_absolute' if 'actions/tcp_pose_absolute' in file else 'actions/cartesian'
+        count = len(file[action_key])
+        if action_key == 'actions/tcp_pose_absolute':
+            np.testing.assert_array_equal(file[action_key][:, :7], file['commands/ee_target_base'][:])
         if not file.attrs['complete'] or len(t) != count + 1 or not np.all(np.diff(t) > 0):
             raise ValueError('Incomplete episode or invalid T/T+1 chronology')
         np.testing.assert_array_equal(t, file['time/camera_s'][:])
@@ -69,12 +80,14 @@ def main():
     parser.add_argument('--episodes_per_env', type=int, default=1)
     parser.add_argument('--clearance_mm', type=float, choices=[1., .5, .25, .1], default=.5)
     parser.add_argument('--servo_hz', type=int, choices=[60, 120, 240], default=240)
-    parser.add_argument('--solver_profile', choices=['baseline', 'low_iter_candidate'], default='baseline')
+    parser.add_argument('--solver_profile', choices=['baseline', 'precision128', 'precision192', 'low_iter_candidate'], default='baseline')
     parser.add_argument('--replay', action='store_true', help='Extra saved-action replay for validation; not required for every collection.')
+    parser.add_argument('--reset_mode', choices=['state', 'simulation'], default='simulation')
     parser.add_argument('--reference_reads', action='store_true', help='Use legacy per-row pose/CPU reads for paired performance comparison.')
     parser.add_argument('--profile', action='store_true', help='Time inclusive SimulationContext.step calls; no separate simulate/fetch attribution.')
     parser.add_argument('--max_wall_seconds', type=float, default=3600.)
     parser.add_argument('--compression', choices=['gzip', 'lzf'], default='lzf')
+    parser.add_argument('--initial_pose', choices=['legacy','grid_center'], default='legacy')
     AppLauncher.add_app_launcher_args(parser)
     args = parser.parse_args()
     if args.num_envs < 1 or args.episodes_per_env < 1 or len(args.grid_ids) not in (1, args.num_envs):
@@ -87,24 +100,30 @@ def main():
     import env_config as cfg
     for key, value in cfg.EXPERT_FAST_OVERRIDES.items():
         setattr(cfg, key, value)
-    if args.solver_profile != 'baseline' and args.clearance_mm != .5:
+    if args.solver_profile == 'low_iter_candidate' and args.clearance_mm != .5:
         parser.error('The low-iteration candidate is restricted to 0.50 mm; use baseline for other clearances')
     for key, value in cfg.COLLECTION_SOLVER_PROFILES[args.solver_profile].items():
         setattr(cfg, key, value)
-    if abs(cfg.PHYSICS_DT_S - 1/240) > 1e-12:
-        parser.error('Collector currently validates 240 Hz physics only')
+    if not any(abs(cfg.PHYSICS_DT_S - 1/hz) < 1e-12 for hz in (240, 480)):
+        parser.error('Collector supports 240 or 480 Hz physics only')
+    cfg.INITIAL_POSE_PROFILE = args.initial_pose
+    if args.initial_pose == 'grid_center':
+        from env_workspace_grid import grid_center_initial_configuration
+        initial_pose = grid_center_initial_configuration()
+        cfg.INITIAL_ARM_JOINT_POSITIONS = tuple(initial_pose['q'])
+        print('[INITIAL POSE]', initial_pose, flush=True)
     from env_workspace_grid import get_grid_point
     grids = args.grid_ids * args.num_envs if len(args.grid_ids) == 1 else args.grid_ids
     positions = [get_grid_point(grid)['hole_position_m'] for grid in grids]
     args.data_dir.mkdir(parents=True, exist_ok=True)
     report = dict(state='starting', split='unassigned', num_envs=args.num_envs,
         grid_ids=grids, requested_episodes=args.num_envs * args.episodes_per_env,
-        physics_hz=240, servo_hz=args.servo_hz, policy_hz=30, solver_profile=args.solver_profile,
+        physics_hz=round(1/cfg.PHYSICS_DT_S), servo_hz=args.servo_hz, policy_hz=30, solver_profile=args.solver_profile,
         replay_requested=args.replay, reference_reads=args.reference_reads, device=args.device,
-        reset_mode='batch_barrier_fixed_holes', episodes=[], timing_seconds={})
+        reset_mode='batch_barrier_fixed_holes', simulation_reset_mode=args.reset_mode, episodes=[], timing_seconds={})
     def save():
         write_json(args.data_dir / 'collection_summary.json', report)
-        write_json(args.data_dir / 'manifest.json', dict(schema='yam_cartesian_rgbd_pilot_v1',
+        write_json(args.data_dir / 'manifest.json', dict(schema='yam_absolute_tcp_rgbd_v2',
             split='unassigned', episodes=report['episodes']))
     save()
     args.enable_cameras = True
@@ -118,7 +137,7 @@ def main():
         np.random.seed(0)
         torch.manual_seed(0)
         import isaaclab.sim as sim_utils
-        from env_yam import create_simulation
+        from env_yam import create_simulation, runtime_version
         from env_yam import ParallelYamScene, YamPickInsertEnv, CartesianYamEnv
         from env_expert import ParallelExpert
         from env_dataset import WristCameraBatch, EpisodeRecorder
@@ -143,7 +162,7 @@ def main():
         low.legacy_pose_reads = args.reference_reads
         low.profile_seconds = {}
         env = CartesianYamEnv(low)
-        obs, _ = env.reset()
+        obs, _ = env.reset(reset_mode=args.reset_mode)
         reference = [scene.robot.get_ee_pose_base(row) for row in range(args.num_envs)]
         position_difference = max(float(np.linalg.norm(obs['ee_pose_base'][row, :3].cpu().numpy() - p))
             for row, (p, _) in enumerate(reference))
@@ -168,7 +187,7 @@ def main():
         sources = ['env_config.py', 'robot_yam.py', 'env_yam.py', 'env_expert.py',
             'env_task.py', 'env_dataset.py', 'env_workspace_grid.py', 'env_profiling.py', 'record_expert_data.py']
         hashes = {name: hashlib.sha256((cfg.PROJECT_ROOT / name).read_bytes()).hexdigest() for name in sources}
-        metadata = dict(split='unassigned', seed=0, action_schema=env.ACTION_SCHEMA,
+        metadata = dict(split='unassigned', seed=0, action_schema=env.ACTION_SCHEMA, reset_mode=args.reset_mode,
             backend='isaaclab-2.1.0_physx_sim-4.5', public_quaternion_order='xyzw', native_quaternion_order='wxyz',
             device=str(sim.device), solver_profile=args.solver_profile,
             robot_config=jsonable(vars(scene.robot.config)),
@@ -177,7 +196,7 @@ def main():
             policy_observation_keys=['obs/images/rgb', 'obs/joint_position', 'obs/gripper_opening'],
             privileged_not_policy_input=True, compression=args.compression, source_sha256=hashes,
             environment_config={key: jsonable(getattr(cfg, key)) for key in dir(cfg) if key.isupper()},
-            versions={key: importlib.metadata.version(key) for key in ('isaaclab','isaacsim','torch','h5py')})
+            versions={key: runtime_version(key) for key in ('isaaclab','isaacsim','torch','h5py')})
         write_json(args.data_dir / 'environment_config.json', metadata)
         # Timed collection excludes setup and shader warmup; replay is timed separately.
         timings.clear()
@@ -190,7 +209,8 @@ def main():
             low.profile_seconds = {}
             profiler.sections.clear()
             if batch:
-                obs, _ = env.reset()
+                obs, _ = env.reset(reset_mode=args.reset_mode)
+                cameras.reset()
                 frames = capture(force=True)
             expert = ParallelExpert(scene, args.data_dir / 'expert_diagnostics' / f'batch_{batch:03d}',
                 args.clearance_mm, observation=obs)
@@ -248,7 +268,11 @@ def main():
                         # the end of its servo tick. Do not label future state.
                         measured[-1] = state['joint_position']
                     writer = writers[row]
-                    writer.append(action[row], info['commanded_pose_base'][row], state, frame,
+                    writer.append(info['policy_action'][row], info['commanded_pose_base'][row], state, frame,
+                        requested_action=action[row],
+                        servo_native_targets=info['servo_native_joint_targets'][keep, row],
+                        servo_feedforwards=info['servo_feedforward_efforts'][keep, row],
+                        servo_drive_limits=info['servo_drive_effort_limits'][keep, row],
                         servo_actions=info['servo_joint_actions'][keep, row],
                         servo_timestamps=servo_times, servo_joint_positions=measured,
                         servo_measurement_timestamps=measured_times,
@@ -284,27 +308,54 @@ def main():
                 print(f'[REPLAY] batch={batch}', flush=True)
                 stamp = time.perf_counter()
                 replay = []
-                for entry in batch_entries:
+                render_steps = set()
+                replay_entries = replay_entries_by_env(batch_entries, args.num_envs)
+                for entry in replay_entries:
                     with h5py.File(args.data_dir / entry['file'], 'r') as file:
-                        replay.append((file['actions/cartesian'][:], file['obs/ee_pose_base'][:]))
-                obs, _ = env.reset()
+                        replay.append((file['actions/tcp_pose_absolute'][:], file['obs/ee_pose_base'][:]))
+                        camera_times = file['time/camera_s'][:]
+                        render_steps.update(np.rint((camera_times - camera_times[0]) / low.physics_dt).astype(int).tolist())
+                obs, _ = env.reset(reset_mode=args.reset_mode)
+                cameras.reset()
+                replay_start_step = low.global_steps
+                # Lab 2.1 render() calls forward(), updating articulation
+                # kinematics. Match the original warmup and render boundaries,
+                # including terminal substeps, instead of silently changing
+                # the backend execution path during a saved-action replay.
+                for _ in range(8):
+                    capture(force=True)
+                def replay_observer(dt, current):
+                    if low.global_steps - replay_start_step in render_steps:
+                        capture()
                 maxima = np.zeros(args.num_envs)
+                max_ticks = np.zeros(args.num_envs, dtype=int)
+                first_drift_ticks = [None] * args.num_envs
+                initial_errors = [float(np.linalg.norm(obs['ee_pose_base'][row, :3].cpu().numpy() - poses[0, :3]))
+                    for row, (_, poses) in enumerate(replay)]
                 for tick in range(max(len(item[0]) for item in replay)):
                     if not launcher.app.is_running() or (args.data_dir / 'STOP_REQUESTED').exists():
                         raise InterruptedError('Replay stopped; completed recordings retained')
                     if time.perf_counter() - total_start > args.max_wall_seconds:
                         raise TimeoutError('Collection/replay wall-time limit exceeded')
-                    issued = np.zeros((args.num_envs, 7), dtype=np.float32)
+                    issued = torch.cat([obs['ee_pose_base'], obs['gripper_opening']], dim=1).cpu().numpy()
                     for row, (actions, _) in enumerate(replay):
                         if tick < len(actions):
                             issued[row] = actions[tick]
-                    obs, _, _, _, _ = env.step(torch.as_tensor(issued, device=sim.device))
+                    obs, _, _, _, _ = env.step(torch.as_tensor(issued, device=sim.device), physics_observer=replay_observer)
                     measured = obs['ee_pose_base'][:, :3].cpu().numpy()
                     for row, (actions, poses) in enumerate(replay):
                         if tick < len(actions):
-                            maxima[row] = max(maxima[row], float(np.linalg.norm(measured[row] - poses[tick+1, :3])))
-                for row, entry in enumerate(batch_entries):
+                            difference = float(np.linalg.norm(measured[row] - poses[tick+1, :3]))
+                            if difference > maxima[row]:
+                                maxima[row], max_ticks[row] = difference, tick
+                            if difference > .0001 and first_drift_ticks[row] is None:
+                                first_drift_ticks[row] = tick
+                for row, entry in enumerate(replay_entries):
                     entry.update(replay_success=bool(low.success[row]), replay_max_position_difference_m=float(maxima[row]),
+                        replay_reason=low.reasons[row], replay_max_error_policy_tick=int(max_ticks[row]),
+                        replay_first_0p1mm_error_policy_tick=first_drift_ticks[row],
+                        replay_initial_position_difference_m=initial_errors[row],
+                        replay_render_schedule='recorded_camera_physics_steps',
                         replay_passed=bool(low.success[row]) and maxima[row] <= .003)
                 charge('optional_replay', stamp)
             save()
@@ -430,7 +481,7 @@ def campaign_main():
                 for job in jobs for grid_id in job['grid_ids']}
             state = dict(state='running', started_unix_s=time.time(), num_envs=args.num_envs,
                 sources=sources(), assets=assets(), grid=grid, jobs=jobs, cases=cases,
-                attempts=[], settings=dict(servo_hz=240, physics_hz=240, solver_profile='baseline',
+                attempts=[], settings=dict(servo_hz=240, physics_hz=round(1/cfg.PHYSICS_DT_S), solver_profile='baseline',
                     compression='gzip', replay=False, episodes_per_position=1, split='unassigned'))
             snapshot = root/'source_snapshot'
             snapshot.mkdir()

@@ -121,6 +121,14 @@ class EpisodeRecorder:
         if compression not in ('gzip', 'lzf', None) or buffer_rows < 1:
             raise ValueError('Invalid writer compression/buffer size')
         self.compression = compression
+        if metadata.get('action_schema') not in (None, 'base_measured_delta_rotvec_absolute_opening_v1',
+                                                'base_absolute_tcp_pose_opening_v2'):
+            raise ValueError('Unknown action schema; refuse implicit reinterpretation')
+        self.absolute = metadata.get('action_schema') == 'base_absolute_tcp_pose_opening_v2'
+        self.action_size = 8 if self.absolute else 7
+        self.action_key = 'actions/tcp_pose_absolute' if self.absolute else 'actions/cartesian'
+        if self.absolute:
+            self.SCHEMA = 'yam_absolute_tcp_rgbd_v2'
         self.servo_period = metadata.get('servo_period_s', 1/240)
         self.buffer_rows = buffer_rows
         self.pending = {}
@@ -132,7 +140,8 @@ class EpisodeRecorder:
             raise FileExistsError('Episode output exists; never overwrite a previous episode')
         self.file = h5py.File(self.partial, 'x')
         self.file.attrs.update(schema_version=self.SCHEMA, complete=False,
-            metadata_json=json.dumps(metadata), coordinate_frame='BASE', quaternion_order='XYZW')
+            metadata_json=json.dumps(metadata), coordinate_frame='BASE', quaternion_order='XYZW',
+            action_schema=metadata.get('action_schema', 'legacy_delta_v1'))
         self.steps = 0
         self.last_timestamp = None
         self.last_camera_frame = None
@@ -227,7 +236,8 @@ class EpisodeRecorder:
         self._observation(obs, frame)
 
     def append(self, action, commanded_pose, obs_next, frame_next, *, servo_actions, servo_timestamps,
-               servo_joint_positions, terminated, truncated, reward, servo_measurement_timestamps=None):
+               servo_joint_positions, terminated, truncated, reward, servo_measurement_timestamps=None,
+               requested_action=None, servo_native_targets=None, servo_feedforwards=None, servo_drive_limits=None):
         if self.last_timestamp is None:
             raise RuntimeError('begin() before append()')
         self._validate_observation(obs_next, frame_next)
@@ -236,8 +246,18 @@ class EpisodeRecorder:
         servo_joint_positions = array(servo_joint_positions)
         measured_times = (servo_timestamps + self.servo_period if servo_measurement_timestamps is None
             else array(servo_measurement_timestamps))
-        if action.shape != (7,) or commanded_pose.shape != (7,) or not np.isfinite(action).all() or not np.isfinite(commanded_pose).all():
+        if action.shape != (self.action_size,) or commanded_pose.shape != (7,) or not np.isfinite(action).all() or not np.isfinite(commanded_pose).all():
             raise ValueError('Invalid policy action/commanded pose')
+        if self.absolute:
+            if not np.array_equal(action[:7].astype(np.float32), commanded_pose.astype(np.float32)):
+                raise ValueError('Absolute action must equal the actual accepted TCP target')
+            if abs(np.linalg.norm(action[3:7])-1.) > 1e-4:
+                raise ValueError('Absolute action quaternion must be normalized')
+            if any(v is None for v in (servo_native_targets, servo_feedforwards, servo_drive_limits)):
+                raise ValueError('Absolute schema requires actual servo targets and effort inputs')
+            for value, width in ((servo_native_targets, 8), (servo_feedforwards, 6), (servo_drive_limits, 6)):
+                if array(value).shape != (len(servo_timestamps), width) or not np.isfinite(array(value)).all():
+                    raise ValueError('Invalid native servo command arrays')
         if servo_actions.shape != (len(servo_timestamps), 7) or servo_joint_positions.shape != (len(servo_timestamps), 6):
             raise ValueError('Servo arrays are misaligned')
         if not all(np.isfinite(value).all() for value in (servo_actions, servo_timestamps, servo_joint_positions)):
@@ -248,7 +268,12 @@ class EpisodeRecorder:
         if measured_times.shape != servo_timestamps.shape or not np.isfinite(measured_times).all() or (measured_times > end + 1e-9).any() or (measured_times <= servo_timestamps).any():
             raise ValueError('Servo measurement timestamps must fall inside their recorded transition')
         offset = self.counts.get('servo/joint_actions', 0)
-        self._append('actions/cartesian', action.astype(np.float32))
+        self._append(self.action_key, action.astype(np.float32))
+        if self.absolute:
+            requested = action if requested_action is None else array(requested_action)
+            if requested.shape != (8,) or not np.isfinite(requested).all():
+                raise ValueError('Invalid requested absolute action')
+            self._append('actions/requested_tcp_pose_absolute', requested.astype(np.float32))
         self._append('commands/ee_target_base', commanded_pose.astype(np.float32))
         self._append('time/action_start_s', np.float64(self.last_timestamp))
         self._append('time/action_end_s', np.float64(end))
@@ -262,6 +287,11 @@ class EpisodeRecorder:
             self._append('servo/command_timestamp_s', np.float64(timestamp))
             self._append('servo/measured_joint_position', measured.astype(np.float32))
             self._append('servo/measured_timestamp_s', np.float64(measured_time))
+        if self.absolute:
+            for key, values in (('native_joint_position_targets', servo_native_targets),
+                                ('feedforward_effort', servo_feedforwards), ('drive_effort_limits', servo_drive_limits)):
+                for value in array(values):
+                    self._append('servo/' + key, value.astype(np.float32))
         self._observation(obs_next, frame_next)
         self.steps += 1
 
@@ -297,6 +327,13 @@ class WristCameraBatch:
             self.frames = self.camera.capture_all(sim, timestamp)
             self.timestamp = timestamp
         return self.frames
+
+    def reset(self):
+        self.timestamp = None
+        self.frames = None
+        self.camera.last_timestamp = None
+        self.camera.output_indices = None
+        self.camera.camera.reset()
 
     def metadata(self, env_id):
         return self.camera.metadata(env_id)

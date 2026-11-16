@@ -1,0 +1,2 @@
+# Isolated SDK for current API key formats; do not install into Isaac's runtime.
+wandb==0.31.0

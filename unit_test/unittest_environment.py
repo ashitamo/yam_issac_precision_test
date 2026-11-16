@@ -218,6 +218,32 @@ class EnvironmentValidationTests(unittest.TestCase):
             set_joint_position_target=lambda command: None)
         return expert
 
+    def test_insertion_transition_uses_depth_and_keeps_geometry_as_diagnostic(self):
+        from env_task import insertion_release_ready
+        top = cfg.TABLE_POSITION_M[2] + cfg.TABLE_SIZE_M[2]/2
+        valid = dict(depth=.0301, radial_envelope=.005006, lowest_z=top+.001)
+        self.assertTrue(insertion_release_ready(valid, .005))
+        self.assertFalse(insertion_release_ready(dict(valid, depth=.0299), .005))
+        self.assertTrue(insertion_release_ready(dict(valid, radial_envelope=.005051), .005))
+        self.assertTrue(insertion_release_ready(dict(valid, lowest_z=top-.000051), .005))
+
+    def test_release_unloads_at_bounded_rate_until_fully_open(self):
+        expert = self.make_feedback_fixture(False)
+        expert.defer_commands = True
+        expert.stages = [('release', np.zeros(3), cfg.GRASP_OPENING_M)]
+        expert.release_initial_opening = .008
+        times = np.linspace(0., 8., 81)
+        openings = []
+        for time in times:
+            expert.stage_time = time
+            expert.command(.1)
+            openings.append(-2 * expert.pending_joint_command['joint7'])
+            self.assertEqual(expert.pending_joint_command['joint7'], expert.pending_joint_command['joint8'])
+        self.assertAlmostEqual(openings[0], .008)
+        self.assertAlmostEqual(openings[-1], cfg.GRASP_OPENING_M)
+        self.assertTrue(np.all(np.diff(openings) >= -1e-12))
+        self.assertTrue(np.all(np.diff(openings) <= cfg.RELEASE_OPENING_RATE_M_S*np.diff(times) + 1e-12))
+
     def test_parallel_expert_defers_writes_and_keeps_commands_independent(self):
         first = self.make_feedback_fixture(False)
         second = self.make_feedback_fixture(False)
@@ -281,6 +307,15 @@ class EnvironmentValidationTests(unittest.TestCase):
             expert.stage_time += .1
         actual_tip = expert.robot.get_ee_pose_base()[0]
         self.assertLess(abs(actual_tip[0]), .00002)
+
+    def test_fine_alignment_limits_each_translation_correction(self):
+        expert = self.make_feedback_fixture(True)
+        expert.measured_tip = np.array([.01, 0., .035])
+        before = expert.stages[0][1].copy()
+        expert.command(.1)
+        shift = expert.stages[0][1] - before
+        self.assertLess(shift[0], 0.)
+        self.assertLessEqual(np.linalg.norm(shift), cfg.ALIGN_MAX_TRANSLATION_CORRECTION_M+1e-12)
 
     def test_alignment_does_not_integrate_during_approach(self):
         expert = self.make_feedback_fixture(False)

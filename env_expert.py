@@ -1,7 +1,7 @@
 """One episode's pick-and-insert state, optionally selecting a batched scene row."""
 
 import env_config as cfg
-from env_task import peg_geometry, release_ready, geometry_diagnostic_thresholds, contact_gate_pass
+from env_task import alignment_limits, peg_geometry, release_ready, geometry_diagnostic_thresholds, contact_gate_pass, position_settling_rate
 import numpy as np
 import xml.etree.ElementTree as ET
 import json
@@ -10,6 +10,17 @@ from pathlib import Path
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 from env_yam import tensor
+
+
+def vertical_axis_correction(axis):
+    """Shortest rotation to +Z, without an unconstrained yaw component."""
+    axis = np.asarray(axis, dtype=float)
+    axis = axis / np.linalg.norm(axis)
+    cross = np.cross(axis, [0., 0., 1.])
+    sine = np.linalg.norm(cross)
+    if sine < 1e-12:
+        return Rotation.from_rotvec([np.pi if axis[2] < 0 else 0., 0., 0.])
+    return Rotation.from_rotvec(cross * (np.arctan2(sine, axis[2]) / sine))
 
 
 class GraspValidation:
@@ -47,6 +58,7 @@ class GraspValidation:
         self.last_log_time = -cfg.TRACK_LOG_PERIOD_S
         self.hold_reference = None
         self.max_hold_slip = 0.0
+        self.hold_slip_warnings = []
         self.grasp_success = False
         self.insertion_success = False
         self.release_wait_time = 0.0
@@ -175,6 +187,15 @@ class GraspValidation:
             value = (raw.torch if hasattr(raw, "torch") else raw)[self.env_id]
         return float(value.norm().item())
 
+    def _peg_settling_rate(self):
+        history = getattr(self, '_peg_position_history', [])
+        timestamp = (float(self.observation['physics_timestamp_s'][self.env_id].item())
+            if getattr(self, 'observation', None) is not None else self.stage_time)
+        rate = position_settling_rate(history, timestamp, self._peg_position(), cfg.RELEASE_POSITION_WINDOW_S)
+        self._peg_position_history = history
+        self.last_peg_settling_rate = rate
+        return rate
+
     def _ee_pose(self):
         if getattr(self, "observation", None) is not None:
             pose = self.observation["ee_pose_base"][self.env_id].detach().cpu().numpy()
@@ -239,7 +260,7 @@ class GraspValidation:
         if name == "align" and self.alignment_feedback_enabled and self.stage_time - self.last_alignment_time >= cfg.ALIGN_FEEDBACK_PERIOD_S:
             actual_position, actual_rotation = self._ee_pose()
             tip_relative = actual_rotation.inv().apply(self.measured_tip - actual_position)
-            correction = Rotation.align_vectors(np.array([[0.0, 0.0, 1.0]]), self.measured_axis[None, :])[0]
+            correction = vertical_axis_correction(self.measured_axis)
             previous_rotation = self.orientation
             # Increment the existing command from measured peg error. Blending
             # absolute poses leaks away the correction for steady tracking bias.
@@ -247,7 +268,9 @@ class GraspValidation:
             tip_target = self.hole_top + np.array([0.0, 0.0, cfg.PREINSERT_TIP_GAP_M])
             previous_target = self.stages[self.stage_index][1]
             rotation_shift = self.orientation.apply(tip_relative) - previous_rotation.apply(tip_relative)
-            ee_target = previous_target + cfg.ALIGN_FEEDBACK_GAIN * (tip_target - self.measured_tip) - rotation_shift
+            correction_m = cfg.ALIGN_TRANSLATION_FEEDBACK_GAIN * (tip_target - self.measured_tip)
+            correction_m *= min(1., cfg.ALIGN_MAX_TRANSLATION_CORRECTION_M / max(np.linalg.norm(correction_m), 1e-12))
+            ee_target = previous_target + correction_m - rotation_shift
             self.target_q = self.solve_ik(ee_target, warm_start_only=True)
             self.stages[self.stage_index] = (name, ee_target, opening)
             self.last_alignment_time = self.stage_time
@@ -261,6 +284,10 @@ class GraspValidation:
             self.last_insertion_ik_time = self.stage_time
         self.commanded_q += np.clip(self.target_q - self.commanded_q, -cfg.ARM_COMMAND_SPEED_RAD_S * dt, cfg.ARM_COMMAND_SPEED_RAD_S * dt)
         command = {f"joint{i+1}": float(q) for i, q in enumerate(self.commanded_q)}
+        if name == 'release':
+            # Unload the grasp before moving the fingers clear; avoid a full
+            # outward force step kicking the free peg during its final drop.
+            opening = min(opening, self.release_initial_opening + cfg.RELEASE_OPENING_RATE_M_S*self.stage_time)
         finger_target = self.robot.opening_to_joint_position(opening)
         command.update(joint7=finger_target, joint8=finger_target)
         self.pending_joint_command = command
@@ -307,8 +334,12 @@ class GraspValidation:
         radial_envelope = geometry['radial_envelope']
         peg_relative = orientation.inv().apply(peg_position - position)
         if name in {"insert", "release"} and self.insertion_depth_m > 0.0:
-            self.max_insertion_radial_violation_m = max(
-                self.max_insertion_radial_violation_m, max(0.0, radial_envelope - self.hole_radius_m))
+            violation = max(0.0, radial_envelope - self.hole_radius_m)
+            if violation > self.max_insertion_radial_violation_m:
+                self.max_insertion_radial_violation_m = violation
+                self.peak_radial_contact = dict(time_s=self.time, stage=name,
+                    depth_m=self.insertion_depth_m, peg_tilt_deg=tilt_deg,
+                    peg_position_m=peg_position.tolist(), peg_axis=peg_axis.tolist())
             # A tilted flat cylinder reaches below its axis endpoint by r*sin(tilt).
             lowest_z = peg_tip[2] - self.peg_diameter / 2 * np.sqrt(max(0.0, 1 - peg_axis[2] ** 2))
             table_top = cfg.TABLE_POSITION_M[2] + cfg.TABLE_SIZE_M[2] / 2
@@ -342,13 +373,12 @@ class GraspValidation:
                 print(f"[INSERT] axis_xy_error_mm={self.axis_xy_error_m * 1000 if self.axis_xy_error_m is not None else None}; depth_mm={self.insertion_depth_m * 1000:.3f}; tilt_deg={tilt_deg:.3f}", flush=True)
         if name in {"transfer", "align"}:
             self.max_hold_slip = max(self.max_hold_slip, float(np.linalg.norm(peg_relative - self.hold_reference)))
-            if self.max_hold_slip > cfg.MAX_HOLD_SLIP_M:
-                self.finish(False, f"Peg slipped during {name}")
-                return
+            self._warn_hold_slip(name)
         if name == "hold":
             self.max_hold_slip = max(self.max_hold_slip, float(np.linalg.norm(peg_relative - self.hold_reference)))
-            if peg_position[2] < cfg.MIN_LIFTED_PEG_CENTER_Z_M or self.max_hold_slip > cfg.MAX_HOLD_SLIP_M:
-                self.finish(False, "Peg dropped or slipped during hold")
+            self._warn_hold_slip(name)
+            if peg_position[2] < cfg.MIN_LIFTED_PEG_CENTER_Z_M:
+                self.finish(False, "Peg dropped during hold")
                 return
         self.stable_time = self.stable_time + dt if reached else 0.0
         if self.stage_time > cfg.STAGE_TIMEOUT_S:
@@ -371,21 +401,24 @@ class GraspValidation:
         elif name == "hold":
             advance = reached and self.stage_time >= cfg.LIFT_HOLD_S
         elif name == "align":
+            limits = alignment_limits(self.hole_radius_m, self.peg_diameter)
             aligned = (self.alignment_feedback_enabled and self.axis_xy_error_m is not None
-                       and self.axis_xy_error_m <= min(cfg.ALIGN_MAX_AXIS_ERROR_M, self.clearance_m * cfg.ALIGN_CLEARANCE_FRACTION)
-                       and tilt_deg <= cfg.ALIGN_MAX_TILT_DEG
+                       and self.axis_xy_error_m <= limits["xy_m"]
+                       and tilt_deg <= limits["tilt_deg"]
                        and 0.0 < peg_tip[2] - self.hole_top[2] <= 2.0 * cfg.PREINSERT_TIP_GAP_M)
             self.close_stable_time = self.close_stable_time + dt if aligned and reached else 0.0
             advance = self.close_stable_time >= cfg.REACHED_HOLD_S
         elif name == "insert":
             descent_done = self.stage_time >= (cfg.PREINSERT_TIP_GAP_M + cfg.INSERTION_COMMAND_DEPTH_M) / cfg.INSERTION_SPEED_M_S
-            at_release_pose = descent_done and geometry_inside and error <= cfg.INSERTION_RELEASE_POSITION_TOLERANCE_M
+            from env_task import insertion_release_ready
+            at_release_pose = (descent_done and insertion_release_ready(geometry, self.hole_radius_m)
+                               and error <= cfg.INSERTION_RELEASE_POSITION_TOLERANCE_M)
             self.close_stable_time = self.close_stable_time + dt if at_release_pose else 0.0
             advance = self.close_stable_time >= cfg.INSERTION_VERIFY_HOLD_S
         elif name == "release":
             opened = self._opening() >= cfg.GRASP_OPENING_M - cfg.CLOSE_GAP_TOLERANCE_M
             if cfg.RELEASE_MODE == "settled":
-                peg_speed = self._peg_speed()
+                peg_speed = self._peg_settling_rate()
                 ready = self._release_ready(opened, peg_tip[2], peg_speed, geometry_inside)
                 self.release_wait_time = self.release_wait_time + dt if ready else 0.0
                 advance = ready and self.release_wait_time >= cfg.RELEASE_SETTLE_HOLD_S
@@ -424,7 +457,7 @@ class GraspValidation:
                 self.finish(True, f"Lift hold passed ({cfg.LIFT_HOLD_S:.2f} s)")
                 return
             self.tip_in_ee = orientation.inv().apply(peg_tip - position)
-            correction = Rotation.align_vectors(np.array([[0.0, 0.0, 1.0]]), peg_axis[None, :])[0]
+            correction = vertical_axis_correction(peg_axis)
             self.orientation = correction * orientation
             opening = self.stages[self.stage_index][2]
             transfer_tip = np.array([*self.hole_top[:2], peg_tip[2]])
@@ -455,9 +488,10 @@ class GraspValidation:
             # retains the static tracking-bias correction learned by alignment.
             self.tip_in_ee = self.orientation.inv().apply(peg_tip - target)
         if name == "insert":
+            self.release_initial_opening = self.stages[self.stage_index][2]
             self.stages[self.stage_index + 1] = ("release", target.copy(), cfg.GRASP_OPENING_M)
         if name == "release":
-            peg_speed = self._peg_speed()
+            peg_speed = self._peg_settling_rate()
             table_top = cfg.TABLE_POSITION_M[2] + cfg.TABLE_SIZE_M[2] / 2.0
             self.released_to_bottom = bool(
                 abs(peg_tip[2] - table_top) <= cfg.RELEASE_BOTTOM_TOLERANCE_M
@@ -482,13 +516,25 @@ class GraspValidation:
     def _release_ready(self, opened, tip_z, peg_speed, geometry_inside):
         return release_ready(opened, tip_z, peg_speed, geometry_inside, self.insertion_depth_m)
 
+    def _warn_hold_slip(self, stage):
+        if self.max_hold_slip <= cfg.MAX_HOLD_SLIP_M:
+            return
+        if any(item['stage'] == stage for item in self.hold_slip_warnings):
+            return
+        event = dict(stage=stage, time_s=self.time, relative_displacement_m=self.max_hold_slip,
+                     threshold_m=cfg.MAX_HOLD_SLIP_M, policy='warning_only')
+        self.hold_slip_warnings.append(event)
+        print(f"[EXPERT WARNING] {stage}: peg/tool relative displacement {self.max_hold_slip*1000:.4f} mm exceeds {cfg.MAX_HOLD_SLIP_M*1000:.1f} mm; continuing", flush=True)
+
     def finish(self, success, reason):
         self.finished = True
         contact_ok = contact_gate_pass(self.max_insertion_radial_violation_m,
                                        self.max_insertion_bottom_penetration_m)
         result = dict(observation_source=self.observation_source, env_id=self.env_id, env_origin_m=self.env_origin.tolist(), success=success, reason=reason, stages=self.stage_results,
                       motion_success=success, contact_gate_pass=contact_ok,
-                      accepted_success=bool(success and (contact_ok or not cfg.RUN_INSERTION)),
+                      accepted_success=bool(success),
+                      geometry_acceptance_policy="warning_only", geometry_warning=not contact_ok,
+                      alignment_tolerances=alignment_limits(self.hole_radius_m, self.peg_diameter),
                       status="completed",
                       grasp_success=self.grasp_success,
                       insertion_success=self.insertion_success,
@@ -500,6 +546,7 @@ class GraspValidation:
                       preinsertion_condition="Stable nominal 3 mm peg-tip gap, before first insertion command",
                       final_insertion_depth_m=self.insertion_depth_m,
                       max_insertion_radial_violation_m=self.max_insertion_radial_violation_m,
+                      peak_radial_contact=getattr(self, 'peak_radial_contact', None),
                       max_insertion_bottom_penetration_m=self.max_insertion_bottom_penetration_m,
                       final_axis_xy_error_m=self.axis_xy_error_m,
                       hole_collision_inscribed_radius_m=self.hole_radius_m,
@@ -513,11 +560,18 @@ class GraspValidation:
                       release_wait_s=cfg.RELEASE_WAIT_S,
                       release_mode=cfg.RELEASE_MODE,
                       release_settle_hold_s=cfg.RELEASE_SETTLE_HOLD_S,
+                      release_opening_rate_m_s=cfg.RELEASE_OPENING_RATE_M_S,
+                      release_speed_metric='position_envelope_rate',
+                      release_position_window_s=cfg.RELEASE_POSITION_WINDOW_S,
+                      final_raw_peg_speed_m_s=self._peg_speed(),
+                      final_peg_settling_rate_m_s=getattr(self, 'last_peg_settling_rate', None),
                       approach_opening_m=cfg.APPROACH_OPENING_M,
                       arm_command_speed_rad_s=cfg.ARM_COMMAND_SPEED_RAD_S,
                       released_to_bottom=self.released_to_bottom,
                       hole_top_m=self.hole_top.tolist(),
                       max_hold_slip_m=self.max_hold_slip,
+                      hold_slip_policy="warning_only", hold_slip_threshold_m=cfg.MAX_HOLD_SLIP_M,
+                      hold_slip_warnings=self.hold_slip_warnings,
                       gravity_compensation_enabled=cfg.GRAVITY_COMPENSATION_ENABLED,
                       grasp_yaw_deg=self.yaw_deg, closing_preload_mm=self.preload_mm,
                       peg_diameter_m=self.peg_diameter,
@@ -540,6 +594,7 @@ class GraspValidation:
                       peg_solver_velocity_iterations=cfg.PEG_VELOCITY_ITERATIONS,
                       scene_min_position_iterations=cfg.SCENE_MIN_POSITION_ITERATIONS,
                       scene_min_velocity_iterations=cfg.SCENE_MIN_VELOCITY_ITERATIONS,
+                      scene_max_velocity_iterations=cfg.SCENE_MAX_VELOCITY_ITERATIONS,
                       tgs_external_forces_every_iteration=cfg.TGS_EXTERNAL_FORCES_EVERY_ITERATION,
                       solve_articulation_contact_last=cfg.SOLVE_ARTICULATION_CONTACT_LAST,
                       object_contact_offset_m=cfg.OBJECT_CONTACT_OFFSET_M,
@@ -552,7 +607,9 @@ class GraspValidation:
         if cfg.RUN_INSERTION:
             (self.output_dir / "pick_insert_result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
         label = "TASK" if cfg.RUN_INSERTION else "GRASP"
-        outcome = 'PASS' if result['accepted_success'] else ('MOTION COMPLETE / CONTACT REJECTED' if success else 'FAIL')
+        if not contact_ok:
+            print(f'[GEOMETRY WARNING] radial={self.max_insertion_radial_violation_m*1e6:.2f}um bottom={self.max_insertion_bottom_penetration_m*1e6:.2f}um; quality warning only', flush=True)
+        outcome = ('PASS / GEOMETRY WARNING' if not contact_ok else 'PASS') if result['accepted_success'] else 'FAIL'
         print(f"[{label} {outcome}] {reason}; report={path}", flush=True)
 
 
@@ -684,7 +741,7 @@ class ParallelExpert:
         compensation[:, self.scene.robot.gripper_joint_indices] = 0.0
         self.scene.robot.set_feedforward_effort_target(compensation)
 
-    def get_cartesian_actions(self, dt, *, observation):
+    def get_delta_cartesian_actions(self, dt, *, observation):
         """Express the expert's issued reference as BASE deltas at policy rate.
 
         FK maps the planned joint command, not an observed future state. The
@@ -706,6 +763,20 @@ class ParallelExpert:
         issued = compose_target(observation['ee_pose_base'].detach().cpu().numpy(), encoded)
         self.last_cartesian_reference = torch.as_tensor(issued, device=joint_action.device, dtype=joint_action.dtype)
         return torch.as_tensor(encoded, device=joint_action.device, dtype=joint_action.dtype)
+
+    def get_cartesian_actions(self, dt, *, observation):
+        """Absolute issued BASE TCP pose + total opening, independent of measured pose."""
+        import torch
+        joint_action = self.get_actions(dt, observation=observation)
+        poses = []
+        for index, expert in enumerate(self.experts):
+            position, rotation = expert.fk(joint_action[index, :6].detach().cpu().numpy())
+            poses.append(np.r_[position, rotation.as_quat()])
+        pose = torch.as_tensor(np.asarray(poses), device=joint_action.device, dtype=joint_action.dtype)
+        self.last_nominal_cartesian_reference = pose.clone()
+        self.last_cartesian_reference = pose.clone()
+        self.last_cartesian_reference_limited = np.zeros(len(poses), dtype=bool)
+        return torch.cat([pose, joint_action[:, 6:7]], dim=1)
 
     def observe(self, dt, observation=None):
         self._accept_observation(observation)

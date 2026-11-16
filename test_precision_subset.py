@@ -49,7 +49,7 @@ def reassess(source, destination):
 
 def signature():
     digest = hashlib.sha256(source_signature().encode())
-    for name in ('env_yam.py', 'env_expert.py', 'test_parallel_expert.py', 'test_precision_subset.py'):
+    for name in ('env_yam.py', 'env_expert.py', 'test_cartesian_adapter.py', 'test_precision_subset.py'):
         digest.update(Path(__file__).with_name(name).read_bytes())
     return digest.hexdigest()
 
@@ -57,6 +57,7 @@ def signature():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--grid_ids', nargs='+', default=['r08_c08', 'r16_c16'])
+    parser.add_argument('--device', default='cuda:0', help='GPU used by every isolated child test.')
     parser.add_argument('--reassess_from', type=Path, help='Reassess existing measurements only; never launches Isaac.')
     parser.add_argument('--output_dir', type=Path, default=Path(__file__).parent / 'validation' / 'precision_c0p10_subset')
     args = parser.parse_args()
@@ -71,15 +72,16 @@ def main():
         parser.error('Choose a fresh output directory')
     initial_signature = signature()
     report = dict(state='running', grid_ids=args.grid_ids, clearance_mm=.1,
-        expert_profile='fast', source_signature=initial_signature, profiles={},
+        expert_profile='fast', controller='CartesianYamEnv / native DLS', source_signature=initial_signature, profiles={},
         all_passed=False, note='Small-sample numerical check only, not 289-point certification')
     write_json(root / 'subset_summary.json', report)
     for profile in PROFILES:
         if signature() != initial_signature:
             raise RuntimeError('Validation source changed; refusing to mix versions')
-        command = [sys.executable, '-u', str(Path(__file__).with_name('test_parallel_expert.py')),
-            '--num_envs', str(len(args.grid_ids)), '--grid_ids', *args.grid_ids,
-            '--clearance_mm', '.1', '--expert_profile', 'fast', '--physics_profile', profile,
+        command = [sys.executable, '-u', str(Path(__file__).with_name('test_cartesian_adapter.py')),
+            '--headless', '--device', args.device,
+            '--expert', '--grid_ids', *args.grid_ids,
+            '--clearance_mm', '.1', '--physics_profile', profile,
             '--output_dir', str(root / profile)]
         print('[PRECISION]', profile, args.grid_ids, flush=True)
         with (root / (profile + '.log')).open('w', encoding='utf-8') as stream:

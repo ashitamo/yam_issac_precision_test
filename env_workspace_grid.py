@@ -125,3 +125,14 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--output_dir', type=Path, default=MANIFEST_PATH.parent)
     screen_workspace(parser.parse_args().output_dir)
+
+
+def grid_center_initial_configuration():
+    """CPU-validated fixed TCP pose above grid center, not a per-case oracle."""
+    model=YamKinematics(cfg.PROJECT_ROOT/'assets/yam_robot_with_gripper/config/cumotion/yam.urdf')
+    target=np.array([*cfg.GRID_CENTER_XY_M,cfg.GRASP_APPROACH_Z_M])
+    rotation=Rotation.from_euler('z',cfg.GRASP_YAW_DEG,degrees=True)*Rotation.from_euler('x',180,degrees=True)
+    solution=model.solve(target,rotation,np.array([0.,.5,.5,0.,0.,0.]))
+    if not solution['reachable']:
+        raise RuntimeError('Grid-center initial pose failed FK/IK validation')
+    return dict(target_base_m=target.tolist(),orientation_xyzw=rotation.as_quat().tolist(),**solution)

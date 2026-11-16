@@ -1,5 +1,8 @@
 # Dataset schema V1 — pilot
 
+> 歷史 delta-action 格式。新版 `record_expert_data.py` 寫入 [V2 absolute TCP](DATASET_SCHEMA_V2.md)；
+> 既有 V1 檔案保留原欄位及結果，使用明確的 legacy adapter 回播。
+
 ## 目前收集入口
 
 使用 `record_expert_data.py`，舊 `test_dataset_pilot.py` 已由它取代。

@@ -1,22 +1,22 @@
-# 執行輸出
+# 重要執行結果
 
-Dataset 已改放 `../data/`；有效 pilot 在 `../data/cartesian_rgbd_pilot_v2/`。
-舊失敗 Cartesian 探測及 parallel_smoke 系列已移到
-`../archive/output_cleanup_20261111/`，其失敗試收 partial HDF5 已刪除。
-下方 smoke 名稱是歷史索引，現需至 archive 查看。
+這裡保留正式／重要模型結果、驗證、失敗重收、資料清理稽核與W&B曲線。
+Smoke／integration／暫緩實驗與一般測試log改放../temp，不刪除。
 
-這裡不放程式或必要資產。失敗的中間探測已移到
-`../archive/parallel_trials_20261111/`，有效輸出的原始日誌收在各目錄內。
+| 路徑 | 用途 |
+|---|---|
+| multiclearance_pose_v3_20261113_001/ | 四公差排程、完整資料模型checkpoint／metrics／續訓資訊 |
+| policy_pose_v3_c0p50_seed0_20261113_001/ | 已完成100epochs的V3小批ACT／DP，重要基線 |
+| recollections_failed_grids_20261114_001/ | 七個失敗grid的成功新回合替換表與重收紀錄 |
+| wandb/ | 已上雲的曲線、本地橋接狀態與雲端驗證 |
+| reports/ | 最新驗證、失敗分析、驗收策略與重要測試通過報告 |
+| absolute_tcp_v2/ | 四公差回播驗證與凍結來源 |
+| splits_loader_v1/ | 資料分割與loader驗證 |
+| ubuntu_validation_20261112/ | Isaac Lab 2.1相容性的重要歷史驗證 |
+| collection_logs/、launch_logs/ | 正式收錄／模型啟動與恢復紀錄 |
+| archives/ | 已刪歷史HDF5之前保留的唯一摘要／設定與清理稽核 |
+| stop_for_container_restart_20261114.json | 已安全停止的checkpoint驗證 |
+| resume_after_container_restart_20261114.json | 精確續訓命令與資料位置 |
+| artifact_relocations_20261114.json | 本次移動的舊→新路徑對照 |
 
-| 目錄 | 用途 |
-| --- | --- |
-| latest | run_environment.py 預設輸出，可被下一次執行更新 |
-| fast_visual_demo、parallel_demo | 使用者執行的可視化 demo，保留未動 |
-| parallel_expert_four_v3、parallel_expert_single_v3 | 多環境入口的完整任務回歸 |
-| parallel_smoke、parallel_smoke_1、parallel_smoke_4 | reset／相同場景短測試，不是完整插入驗證 |
-| profile_single_v1 | 單環境完整 rollout 的分段計時 |
-| speed_fast4_v2 | 候選加速 expert 與引擎細分計時 |
-| release_diagnostics | 隔離開爪回歸 |
-
-正式 4／8／16 環境吞吐比較在 `../validation/throughput_v1/benchmark.json`。
-歷史報告與原始失敗紀錄仍保留，避免清理後只剩成功案例。
+歷史JSON裡保留當時原始路徑；若檔案已移動，依relocations查新位置。不要為整理覆寫原始量測或checkpoint。

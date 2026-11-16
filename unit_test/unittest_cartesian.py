@@ -5,7 +5,7 @@ import torch
 from scipy.spatial.transform import Rotation
 
 import env_config as cfg
-from env_yam import CartesianYamEnv, compose_target, encode_reference, bound_expert_reference
+from env_yam import DeltaCartesianYamEnv as CartesianYamEnv, compose_target, encode_reference, bound_expert_reference
 from unittest_env_interface import FakeScene, load_environment_class
 
 

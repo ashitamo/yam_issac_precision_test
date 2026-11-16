@@ -1,0 +1,23 @@
+{
+  "schema": "yam_checkerboard_split_v1",
+  "role": "rollout_val",
+  "manifest_sha256": "f7146aabf8f0c4fb4c7a86916c5fc35f0f13e5eef38ea2a6beedeec5e540c0b0",
+  "grid_ids": [
+    "r00_c01",
+    "r00_c05",
+    "r00_c11",
+    "r00_c15",
+    "r05_c00",
+    "r05_c06",
+    "r05_c10",
+    "r05_c16",
+    "r11_c00",
+    "r10_c05",
+    "r10_c11",
+    "r11_c16",
+    "r15_c00",
+    "r16_c05",
+    "r16_c11",
+    "r15_c16"
+  ]
+}

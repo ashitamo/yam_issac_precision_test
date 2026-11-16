@@ -10,7 +10,7 @@ import torch
 import trimesh
 from scipy.spatial.transform import Rotation
 import env_config as cfg
-from env_task import peg_geometry, release_ready, contact_gate_pass, geometry_diagnostic_thresholds
+from env_task import peg_geometry, release_ready, contact_gate_pass, geometry_diagnostic_thresholds, position_settling_rate
 
 
 def tensor(value):
@@ -28,8 +28,10 @@ def close_simulation(app):
     sim = sim_utils.SimulationContext.instance()
     try:
         if sim is not None:
-            sim.stop()
+            # Lab 2.1's STOP callback renders until playback resumes. Detach
+            # that subscription before stop(), otherwise standalone close hangs.
             sim.clear_instance()
+            sim.stop()
     finally:
         app.close(wait_for_replicator=False)
 
@@ -69,19 +71,34 @@ class _WxyzIKBoundary:
         return self.controller.compute(ee_pos, xyzw_to_wxyz(ee_quat), jacobian, joint_pos)
 
 
+def runtime_version(package):
+    """Report pip or standalone Isaac Sim versions without inventing metadata."""
+    from importlib.metadata import PackageNotFoundError, version
+    try:
+        return version(package)
+    except PackageNotFoundError:
+        if package != 'isaacsim':
+            raise
+        # Standalone/binary installations have no pip distribution metadata.
+        # Read the running application's version through Isaac Sim's API.
+        from isaacsim.core.version import get_version
+        return get_version()[0]
+
+
 def create_simulation(device):
     """Pinned Lab 2.1 / Sim 4.5 backend; no Isaac Sim 6 physics options."""
-    from importlib.metadata import version
     # v2.1.0 is the repository release; its extension distribution is 0.36.21.
-    if not version('isaacsim').startswith('4.5.') or version('isaaclab') != '0.36.21':
+    if not runtime_version('isaacsim').startswith('4.5.') or runtime_version('isaaclab') != '0.36.21':
         raise RuntimeError('compat/isaaclab-2.1 requires Isaac Sim 4.5.x and Isaac Lab 2.1.0; use main for Sim 6')
     import isaaclab.sim as sim_utils
     from pxr import PhysxSchema
     sim = sim_utils.SimulationContext(sim_utils.SimulationCfg(
         dt=cfg.PHYSICS_DT_S, device=device, enable_scene_query_support=True,
         physx=sim_utils.PhysxCfg(
+            enable_ccd=cfg.CONTINUOUS_COLLISION_DETECTION,
             min_position_iteration_count=cfg.SCENE_MIN_POSITION_ITERATIONS,
-            min_velocity_iteration_count=cfg.SCENE_MIN_VELOCITY_ITERATIONS)))
+            min_velocity_iteration_count=cfg.SCENE_MIN_VELOCITY_ITERATIONS,
+            max_velocity_iteration_count=cfg.SCENE_MAX_VELOCITY_ITERATIONS)))
     physics = PhysxSchema.PhysxSceneAPI.Get(get_current_stage(), sim.cfg.physics_prim_path)
     for method, enabled in (
         ('CreateEnableExternalForcesEveryIterationAttr', cfg.TGS_EXTERNAL_FORCES_EVERY_ITERATION),
@@ -131,6 +148,9 @@ class ParallelYamScene:
             gripper_velocity_limit_sim=cfg.GRIPPER_VELOCITY_LIMIT_M_S,
             gripper_stiffness=cfg.GRIPPER_STIFFNESS_N_M,
             gripper_damping=cfg.GRIPPER_DAMPING_N_S_M)
+        if cfg.INITIAL_ARM_JOINT_POSITIONS is not None:
+            robot_cfg.initial_joint_positions.update({f'joint{i+1}':float(q)
+                for i,q in enumerate(cfg.INITIAL_ARM_JOINT_POSITIONS)})
         YamRobot.spawn_asset(robot_cfg)
         table = sim_utils.CuboidCfg(size=cfg.TABLE_SIZE_M,
                                     collision_props=sim_utils.CollisionPropertiesCfg())
@@ -164,6 +184,8 @@ class ParallelYamScene:
             height=cfg.PEG_LENGTH_M,
             visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=cfg.PEG_COLOR),
             rigid_props=sim_utils.RigidBodyPropertiesCfg(
+                sleep_threshold=cfg.PEG_SLEEP_THRESHOLD,
+                stabilization_threshold=cfg.PEG_STABILIZATION_THRESHOLD,
                 max_depenetration_velocity=cfg.PEG_MAX_DEPENETRATION_M_S,
                 solver_position_iteration_count=cfg.PEG_POSITION_ITERATIONS,
                 solver_velocity_iteration_count=cfg.PEG_VELOCITY_ITERATIONS),
@@ -175,6 +197,9 @@ class ParallelYamScene:
                 restitution=cfg.CONTACT_RESTITUTION),
             mass_props=sim_utils.MassPropertiesCfg(mass=cfg.PEG_MASS_KG))
         peg_spawn.func(source + "/Peg", peg_spawn, translation=cfg.PEG_POSITION_M)
+        from pxr import PhysxSchema
+        PhysxSchema.PhysxRigidBodyAPI.Apply(get_current_stage().GetPrimAtPath(source + '/Peg')).CreateEnableCCDAttr().Set(
+            cfg.CONTINUOUS_COLLISION_DETECTION)
         # PhysX replication copies the prototype's internal actor transforms.
         # Different hole locations require USD clones parsed independently.
         # Articulation/peg tensors are still batched in the same simulator.
@@ -226,6 +251,11 @@ class ParallelYamScene:
         q = tensor(art.data.default_joint_pos)[ids].clone()
         zero = torch.zeros_like(q)
         art.reset(env_ids=ids)
+        if not art.is_fixed_base:
+            root = tensor(art.data.default_root_state)[ids].clone()
+            root[:, :3] += self.scene.env_origins[ids]
+            art.write_root_pose_to_sim(root_pose=root[:, :7], env_ids=ids)
+            art.write_root_velocity_to_sim(root_velocity=root[:, 7:], env_ids=ids)
         art.write_joint_state_to_sim(position=q, velocity=zero, env_ids=ids)
         art.set_joint_position_target(target=q, env_ids=ids)
         art.set_joint_velocity_target(target=zero, env_ids=ids)
@@ -279,6 +309,7 @@ class YamPickInsertEnv:
         self.success = self.terminated.clone()
         self.was_lifted = np.zeros(self.num_envs, dtype=bool)
         self.settle_seconds = np.zeros(self.num_envs)
+        self.peg_position_history = [[] for _ in range(self.num_envs)]
         self.max_radial_violation = np.zeros(self.num_envs)
         self.max_bottom_penetration = np.zeros(self.num_envs)
         self.reasons = [''] * self.num_envs
@@ -287,8 +318,11 @@ class YamPickInsertEnv:
         self.last_action = torch.zeros((self.num_envs, 7), device=self.device)
         self.legacy_pose_reads = False  # paired performance reference only
         self.profile_seconds = None
+        self._hole_position_base = torch.as_tensor(np.asarray(scene.workpiece_positions), dtype=torch.float32, device=self.device).clone()
 
-    def reset(self, env_ids=None):
+    def reset(self, env_ids=None, *, reset_mode='state'):
+        if reset_mode not in ('state', 'simulation'):
+            raise ValueError('reset_mode must be state or simulation')
         ids = torch.arange(self.num_envs, device=self.device) if env_ids is None else torch.as_tensor(env_ids, device=self.device)
         if ids.ndim != 1 or ids.dtype not in (torch.int32, torch.int64):
             raise ValueError('env_ids must be a one-dimensional integer list/tensor')
@@ -297,6 +331,10 @@ class YamPickInsertEnv:
             raise ValueError('Invalid or duplicate env_ids')
         if not self._initialized and ids.numel() != self.num_envs:
             raise ValueError('First reset must initialize all environments')
+        if reset_mode == 'simulation' and self._initialized:
+            if ids.numel() != self.num_envs:
+                raise ValueError('Simulation reset affects all rows; use state for partial resets')
+            self.scene.sim.reset(soft=False)
         self.scene.reset(ids)
         # Refresh native FK without advancing physics or touching episode clocks.
         self.scene.sim.forward()
@@ -307,6 +345,7 @@ class YamPickInsertEnv:
         for index in ids.cpu().tolist():
             self.was_lifted[index] = False
             self.settle_seconds[index] = 0.
+            self.peg_position_history[index].clear()
             self.max_radial_violation[index] = 0.
             self.max_bottom_penetration[index] = 0.
             self.reasons[index] = ''
@@ -321,14 +360,20 @@ class YamPickInsertEnv:
     def _validate_actions(self, actions):
         if not isinstance(actions, torch.Tensor) or actions.shape != (self.num_envs, 7):
             raise ValueError('actions must be a Tensor of shape (num_envs, 7): joint1..6 rad, total jaw opening m')
-        if not actions.is_floating_point() or not bool(torch.isfinite(actions).all()):
+        if not actions.is_floating_point():
             raise ValueError('actions must be finite floating-point values')
         actions = actions.detach().to(device=self.device, dtype=torch.float32).clone()
         limits = tensor(self.robot.articulation.data.joint_pos_limits)[:, self.robot.arm_joint_indices]
-        if bool(((actions[:, :6] < limits[..., 0]) | (actions[:, :6] > limits[..., 1])).any()):
-            raise ValueError('Arm action exceeds joint limits; no silent clipping')
-        if bool(((actions[:, 6] < 0) | (actions[:, 6] > self.robot.max_gripper_opening_m)).any()):
-            raise ValueError('Gripper action exceeds valid total opening range')
+        # All three checks remain; download their results together instead of
+        # synchronizing the device separately for every Python bool.
+        finite, arm_outside, opening_outside = torch.stack((
+            torch.isfinite(actions).all(),
+            ((actions[:, :6] < limits[..., 0]) | (actions[:, :6] > limits[..., 1])).any(),
+            ((actions[:, 6] < 0) | (actions[:, 6] > self.robot.max_gripper_opening_m)).any(),
+        )).cpu().tolist()
+        if not finite:raise ValueError('actions must be finite floating-point values')
+        if arm_outside:raise ValueError('Arm action exceeds joint limits; no silent clipping')
+        if opening_outside:raise ValueError('Gripper action exceeds valid total opening range')
         return actions
 
     def _apply_actions(self, actions):
@@ -378,12 +423,11 @@ class YamPickInsertEnv:
                 for name in ('joint_pos', 'joint_vel', 'joint_pos_target', 'applied_torque', 'computed_torque')},
             privileged=dict(peg_pose_base=peg_pose.detach().clone(),
                 peg_linear_velocity=tensor(peg.data.root_lin_vel_w).detach().clone(),
-                hole_position_base=on_device(self.scene.workpiece_positions)))
+                hole_position_base=self._hole_position_base.clone()))
 
     def _update_task(self):
         obs = self.get_observations()
         pose = obs['privileged']['peg_pose_base'].cpu().numpy()
-        speed = obs['privileged']['peg_linear_velocity'].norm(dim=1).cpu().numpy()
         opened = obs['gripper_opening'][:, 0].cpu().numpy() >= cfg.GRASP_OPENING_M - cfg.CLOSE_GAP_TOLERANCE_M
         active = (~(self.terminated | self.truncated)).cpu().tolist()
         for index in range(self.num_envs):
@@ -399,20 +443,22 @@ class YamPickInsertEnv:
                 self.max_radial_violation[index] = max(self.max_radial_violation[index],
                     max(0., metric['radial_envelope'] - self.scene.hole_radius_m))
                 self.max_bottom_penetration[index] = max(self.max_bottom_penetration[index], max(0., table_top - metric['lowest_z']))
-            ready = self.was_lifted[index] and release_ready(opened[index], metric['tip'][2], speed[index],
+            settling_rate = position_settling_rate(self.peg_position_history[index],
+                self.global_steps * self.physics_dt, pose[index, :3], cfg.RELEASE_POSITION_WINDOW_S)
+            ready = self.was_lifted[index] and release_ready(opened[index], metric['tip'][2], settling_rate,
                 metric['geometry_inside'], metric['depth'])
             self.settle_seconds[index] = self.settle_seconds[index] + self.physics_dt if ready else 0.
             if ready and self.settle_seconds[index] >= cfg.RELEASE_SETTLE_HOLD_S:
                 self.terminated[index] = True
                 passed = contact_gate_pass(self.max_radial_violation[index], self.max_bottom_penetration[index])
-                self.success[index] = passed
-                self.reasons[index] = 'success' if passed else 'contact_violation'
+                self.success[index] = True
+                self.reasons[index] = 'success' if passed else 'success_with_geometry_warning'
             elif self.episode_steps[index].item() * self.physics_dt >= self.max_episode_seconds:
                 self.truncated[index] = True
                 self.reasons[index] = 'timeout'
         return obs
 
-    def step(self, actions, *, render=False, physics_observer=None):
+    def step(self, actions, *, render=False, physics_observer=None, native_commands=None):
         import time
         clock = time.perf_counter
         def charge(name, start):
@@ -423,10 +469,30 @@ class YamPickInsertEnv:
         actions = self._validate_actions(actions)
         active = ~(self.terminated | self.truncated)
         before_done = ~active
-        actions[~active] = self.last_action[~active]
+        if native_commands is None:
+            actions[~active] = self.last_action[~active]
         self.last_action = actions
         stamp = clock()
-        self._apply_actions(actions)
+        if native_commands is None:
+            self._apply_actions(actions)
+        else:
+            targets, feedforward, limits = native_commands
+            for value, width in ((targets, 8), (feedforward, 6), (limits, 6)):
+                if value.shape != (self.num_envs, width) or not bool(torch.isfinite(value).all()):
+                    raise ValueError('Invalid recorded native control inputs')
+            cap = self.robot.config.arm_effort_limit_sim
+            if bool(((limits < 0.) | (feedforward.abs()+limits > cap+1e-5)).any()):
+                raise ValueError('Recorded feedforward and drive exceed total motor budget')
+            art = self.robot.articulation
+            if not torch.allclose(targets[:, self.robot.arm_joint_indices], actions[:, :6], atol=1e-7, rtol=0):
+                raise ValueError('Native targets disagree with the supplied joint action')
+            art.set_joint_position_target(target=targets)
+            effort = torch.zeros_like(targets)
+            effort[:, self.robot.arm_joint_indices] = feedforward
+            art.set_joint_effort_target(target=effort)
+            art.write_joint_effort_limit_to_sim(limits=limits, joint_ids=self.robot.arm_joint_indices)
+            self.robot.arm_feedforward_effort = feedforward.clone()
+            self.robot.arm_drive_effort_limits = limits.clone()
         charge('apply_joint_and_gravity', stamp)
         for substep in range(self.substeps):
             stamp = clock()
@@ -448,6 +514,8 @@ class YamPickInsertEnv:
         return obs, (self.success & ~before_done).float(), self.terminated.clone(), self.truncated.clone(), dict(
             success=self.success.clone(), reason=self.reasons.copy(),
             geometry_diagnostic_thresholds=geometry_diagnostic_thresholds(),
+            geometry_acceptance_policy="warning_only",
+            geometry_warning=[not contact_gate_pass(r,b) for r,b in zip(self.max_radial_violation,self.max_bottom_penetration)],
             max_radial_violation_m=self.max_radial_violation.copy(),
             max_bottom_penetration_m=self.max_bottom_penetration.copy(),
             newly_done=(done & ~before_done).clone(), action_schema=self.ACTION_SCHEMA,
@@ -507,7 +575,7 @@ def bound_expert_reference(action):
     return issued, limited
 
 
-class CartesianYamEnv:
+class DeltaCartesianYamEnv:
     ACTION_SCHEMA = 'base_measured_delta_rotvec_absolute_opening_v1'
 
     def __init__(self, low_level_env, *, controller=None, jacobian_provider=None):
@@ -531,8 +599,9 @@ class CartesianYamEnv:
         self.last_joint_target = None
         self.boundary_observation = None
 
-    def reset(self, env_ids=None):
-        obs, info = self.env.reset(env_ids)
+    def reset(self, env_ids=None, *, reset_mode=None):
+        obs, info = (self.env.reset(env_ids) if reset_mode is None
+            else self.env.reset(env_ids, reset_mode=reset_mode))
         ids = torch.arange(self.num_envs, device=self.device) if env_ids is None else torch.as_tensor(env_ids, device=self.device)
         if self.last_joint_target is None:
             self.last_joint_target = obs['joint_position'].clone()
@@ -571,8 +640,7 @@ class CartesianYamEnv:
         if bool((obs['physics_timestamp_s'] != self.env.global_steps * self.env.physics_dt).any()):
             raise RuntimeError('Low-level environment advanced outside the Cartesian wrapper')
         # Freeze the absolute target ONCE at the policy boundary.
-        target_array = compose_target(obs['ee_pose_base'].detach().cpu().numpy(), actions.detach().cpu().numpy())
-        target = torch.as_tensor(target_array, device=self.device, dtype=torch.float32)
+        target = self._target(actions, obs)
         self.controller.set_command(target)
         before_done = (self.env.terminated | self.env.truncated).clone()
         reward = torch.zeros(self.num_envs, device=self.device)
@@ -582,30 +650,80 @@ class CartesianYamEnv:
         servo_states = []
         slew_flags = []
         limit_flags = []
+        native_targets, feedforwards, drive_limits = [], [], []
+        # Joint bounds and the frozen policy opening do not change within this
+        # policy interval. Keep all per-servo IK, slew and bound checks.
+        bounds = tensor(self.env.robot.articulation.data.joint_pos_limits)[:, self.env.robot.arm_joint_indices]
+        opening = self._opening(actions)
         for servo in range(self.servo_steps):
             proposal = self.controller.compute(obs['ee_pose_base'][:, :3], obs['ee_pose_base'][:, 3:],
                 self.jacobian_provider(), obs['joint_position'])
             limit = cfg.ARM_COMMAND_SPEED_RAD_S * self.env.control_period
             slew_flags.append((proposal - self.last_joint_target).abs() > limit)
             q_target = self.last_joint_target + (proposal - self.last_joint_target).clamp(-limit, limit)
-            bounds = tensor(self.env.robot.articulation.data.joint_pos_limits)[:, self.env.robot.arm_joint_indices]
             limit_flags.append((q_target < bounds[..., 0]) | (q_target > bounds[..., 1]))
             q_target = torch.maximum(torch.minimum(q_target, bounds[..., 1]), bounds[..., 0])
-            joint_action = torch.cat([q_target, actions[:, 6:]], dim=1)
+            joint_action = torch.cat([q_target, opening], dim=1)
             servo_times.append(obs['physics_timestamp_s'].clone())
             obs, current_reward, terminated, truncated, info = self.env.step(joint_action,
                 render=render and servo == self.servo_steps - 1, physics_observer=physics_observer)
             self.last_joint_target = obs['previous_action'][:, :6].clone()
             joint_commands.append(obs['previous_action'].clone())
             servo_states.append(obs['joint_position'].clone())
+            native_targets.append(obs['diagnostics']['joint_pos_target'].clone())
+            feedforwards.append(getattr(self.env.robot, 'arm_feedforward_effort', torch.zeros_like(q_target)).clone())
+            drive_limits.append(getattr(self.env.robot, 'arm_drive_effort_limits', torch.zeros_like(q_target)).clone())
             reward += current_reward
             final.update(info['final_observation'])
         self.boundary_observation = obs
         info.update(action_schema=self.ACTION_SCHEMA, policy_period_s=self.period,
             servo_steps=self.servo_steps, commanded_pose_base=target.clone(),
             policy_action=actions.clone(), servo_joint_actions=torch.stack(joint_commands),
+            servo_native_joint_targets=torch.stack(native_targets),
+            servo_feedforward_efforts=torch.stack(feedforwards), servo_drive_effort_limits=torch.stack(drive_limits),
             servo_command_timestamp_s=torch.stack(servo_times),
             servo_measured_joint_position=torch.stack(servo_states),
             servo_slew_limited=torch.stack(slew_flags), servo_joint_limit_hit=torch.stack(limit_flags),
             newly_done=((terminated | truncated) & ~before_done), final_observation=final)
         return obs, reward, terminated, truncated, info
+
+    def _target(self, actions, obs):
+        return torch.as_tensor(compose_target(obs['ee_pose_base'].detach().cpu().numpy(),
+            actions.detach().cpu().numpy()), device=self.device, dtype=torch.float32)
+
+    def _opening(self, actions):
+        return actions[:, 6:7]
+
+
+class CartesianYamEnv(DeltaCartesianYamEnv):
+    """Primary absolute BASE TCP contract; legacy delta actions are explicit."""
+    ACTION_SCHEMA = 'base_absolute_tcp_pose_opening_v2'
+
+    def reset(self, env_ids=None, *, reset_mode='simulation'):
+        return super().reset(env_ids, reset_mode=reset_mode)
+
+    def _validate(self, actions):
+        if not isinstance(actions, torch.Tensor) or actions.shape != (self.num_envs, 8):
+            raise ValueError('Expected (num_envs, 8): absolute xyz, XYZW quaternion, total opening')
+        if not actions.is_floating_point() or not bool(torch.isfinite(actions).all()):
+            raise ValueError('Absolute TCP actions must be finite floating-point values')
+        actions = actions.detach().to(device=self.device, dtype=torch.float32).clone()
+        if bool((actions[:, :3].abs() > 2.).any()):
+            raise ValueError('Absolute BASE position exceeds 2 metre safety bounds')
+        norm = actions[:, 3:7].norm(dim=1, keepdim=True)
+        if bool(((norm - 1.).abs() > 1e-3).any()):
+            raise ValueError('Absolute orientation must be a unit XYZW quaternion')
+        # Preserve already accepted float32 unit quaternions bit-for-bit on
+        # replay; repeated normalization can otherwise change their last bit.
+        q = torch.where((norm-1.).abs()>1e-6, actions[:, 3:7]/norm, actions[:, 3:7])
+        pivot = q.gather(1, q.abs().argmax(dim=1, keepdim=True))
+        actions[:, 3:7] = q * torch.where(pivot < 0., -1., 1.)
+        if bool(((actions[:, 7] < 0.) | (actions[:, 7] > self.env.robot.max_gripper_opening_m)).any()):
+            raise ValueError('Opening must be absolute total aperture in metres')
+        return actions
+
+    def _target(self, actions, obs):
+        return actions[:, :7].clone()
+
+    def _opening(self, actions):
+        return actions[:, 7:8]

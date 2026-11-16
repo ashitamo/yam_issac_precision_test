@@ -1,0 +1,299 @@
+"""ACT/DP training, held-out validation, versioned checkpoints and exact cursor resume."""
+import argparse
+import copy
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import random
+import time
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader
+
+from dataset_v2 import AbsoluteTcpDataset,Normalizer
+from grid_splits import DEFAULT_MANIFEST,digest,load_manifest
+from policies import build_policy
+from policies.inference import prepare_batch
+
+ROOT=Path(__file__).resolve().parent
+
+
+def atomic_json(path,value):
+    temp=path.with_suffix(path.suffix+'.tmp')
+    temp.write_text(json.dumps(value,indent=2)+'\n');temp.replace(path)
+
+
+def checkpoint_save(path,value):
+    path.parent.mkdir(parents=True,exist_ok=True)
+    temp=path.with_suffix(path.suffix+'.tmp')
+    torch.save(value,temp);temp.replace(path)
+
+
+def source_hashes():
+    files=[ROOT/'train_policy.py',ROOT/'dataset_v2.py',ROOT/'grid_splits.py',*sorted((ROOT/'policies').glob('*.py'))]
+    files += sorted((ROOT/'third_party/act').rglob('*.py')) + sorted((ROOT/'third_party/diffusion_policy/diffusion_policy').rglob('*.py'))
+    files += [ROOT/'third_party/policies.lock.json']
+    return {str(p.relative_to(ROOT)):hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
+
+
+def data_signature(train,val):
+    def describe(dataset):
+        return dict(source=dataset.audit['collection_source_sha256'],runtime=dataset.audit['collection_contract_sha256'],
+            split=dataset.audit['split_manifest_sha256'],clearance_mm=dataset.audit['clearance_mm'],
+            files=[dict(path=str(e.path),grid_id=e.grid_id,transitions=e.transitions,
+                        bytes=e.path.stat().st_size,mtime_ns=e.path.stat().st_mtime_ns) for e in dataset.episodes])
+    return digest(dict(train=describe(train),val=describe(val)))
+
+
+def collection_metadata(path):
+    directory=path.parent
+    while not (directory/'environment_config.json').is_file():
+        if directory==directory.parent:raise FileNotFoundError('No worker environment_config.json for '+str(path))
+        directory=directory.parent
+    return json.loads((directory/'environment_config.json').read_text())
+
+
+def training_epochs(total,divisions):
+    return {math.ceil(total*k/divisions) for k in range(1,divisions+1)}
+
+
+def rng_state(device):
+    return dict(python=random.getstate(),numpy=np.random.get_state(),torch=torch.get_rng_state(),
+                cuda=torch.cuda.get_rng_state(device) if device.type=='cuda' else None)
+
+
+def restore_rng(state,device):
+    random.setstate(state['python']);np.random.set_state(state['numpy']);torch.set_rng_state(state['torch'])
+    if device.type=='cuda' and state['cuda'] is not None:torch.cuda.set_rng_state(state['cuda'],device)
+
+
+@torch.no_grad()
+def update_ema(ema,model,decay):
+    for target,current in zip(ema.parameters(),model.parameters()):target.lerp_(current,1-decay)
+    for target,current in zip(ema.buffers(),model.buffers()):target.copy_(current)
+
+
+def validate(model,loader,device,image_size,seed,max_batches=None):
+    model.eval();generator=torch.Generator(device=device).manual_seed(seed+100000)
+    totals={};samples=0;batches=0
+    with torch.no_grad():
+        for index,batch in enumerate(loader):
+            if max_batches is not None and index>=max_batches:break
+            prepared=prepare_batch(batch,device,image_size)
+            values=model.loss(prepared,generator=generator)
+            size=len(batch['actions']);samples+=size;batches+=1
+            for key,value in values.items():
+                if not torch.isfinite(value):raise RuntimeError('Non-finite validation metric: '+key)
+                totals[key]=totals.get(key,0.)+float(value)*size
+    if not samples:raise RuntimeError('Validation loader has no samples')
+    return dict(metrics={key:value/samples for key,value in totals.items()},samples=samples,batches=batches,
+                complete=max_batches is None or max_batches>=len(loader))
+
+
+def train(args):
+    config=json.loads(args.config.read_text())
+    config=copy.deepcopy(config)
+    model_config,options=config['model'],config['training']
+    if args.smoke:
+        model_config.update(hidden_dim=64,action_horizon=8)
+        if model_config['algorithm']=='act':model_config.update(heads=4,layers=1,dropout=0.)
+        else:model_config.update(channels=[32,64,128],diffusion_steps=20,inference_steps=4)
+        options.update(epochs=2,batch_size=2,num_workers=0,image_size=[64,96],log_every=1)
+    model_config['image_size']=options['image_size']
+    if args.epochs is not None:options['epochs']=args.epochs
+    if args.batch_size is not None:options['batch_size']=args.batch_size
+    if args.num_workers is not None:options['num_workers']=args.num_workers
+    if args.seed is not None:options['seed']=args.seed
+    if args.backbone is not None:model_config['backbone']=args.backbone
+    if args.smoke:model_config['backbone_weights']='none'
+    if min(options['epochs'],options['batch_size'])<1 or options['num_workers']<0:
+        raise ValueError('Invalid training counts')
+    device=torch.device(args.device)
+    if device.type=='cuda':torch.cuda.set_device(device)
+    seed=options['seed'];random.seed(seed);np.random.seed(seed);torch.manual_seed(seed)
+    torch.backends.cudnn.benchmark=False;torch.backends.cudnn.deterministic=True
+    torch.backends.cuda.matmul.allow_tf32=False
+    torch.backends.cudnn.allow_tf32=False
+    output=args.output_dir.resolve()
+    frozen_sources=source_hashes()
+    latest=output/'checkpoints/latest.pt'
+    if args.resume:
+        state=torch.load(latest,map_location='cpu',weights_only=False)
+        if state.get('schema')!='yam_policy_checkpoint_v1':raise ValueError('Unsupported checkpoint')
+        if state['config']!=config:raise ValueError('Resume model/training configuration differs')
+        if state['training_source_sha256']!=frozen_sources:raise ValueError('Training source changed; refusing mixed-version resume')
+        normalizer=Normalizer(state['normalization'],options['normalization'])
+    else:
+        if output.exists() and any(output.iterdir()):raise FileExistsError('Choose a new output directory or --resume')
+        state=None;normalizer=None
+    if (output/'STOP_REQUESTED').exists():raise RuntimeError('Remove the explicit STOP_REQUESTED marker before resuming')
+    common=dict(clearance_mm=args.clearance_mm,split_manifest=args.split_manifest,
+        observation_horizon=model_config['observation_horizon'],action_horizon=model_config['action_horizon'],
+        stride=options['stride'],require_full_coverage=not args.allow_partial)
+    train_data=AbsoluteTcpDataset(args.data_dirs,split='train',normalizer=normalizer,**common)
+    val_data=AbsoluteTcpDataset(args.data_dirs,split='val',normalizer=normalizer,**common)
+    signature=data_signature(train_data,val_data)
+    if state is not None and state['data_signature']!=signature:
+        raise ValueError('Train/Val episode set changed; start a new run rather than resuming on growing data')
+    if normalizer is None:
+        normalizer=Normalizer.fit(train_data,options['normalization'])
+        normalizer.check(val_data.audit)
+        train_data.normalizer=val_data.normalizer=normalizer
+    output.mkdir(parents=True,exist_ok=True)
+    atomic_json(output/'config.json',config)
+    atomic_json(output/'data_audit.json',dict(train=train_data.audit,val=val_data.audit,data_signature=signature))
+    if not (output/'normalization.json').exists():normalizer.save(output/'normalization.json')
+    effective_config=dict(model_config,backbone_weights='none') if args.resume else model_config
+    model=build_policy(effective_config).to(device)
+    optimizer=torch.optim.AdamW(model.parameters(),lr=options['learning_rate'],weight_decay=options['weight_decay'])
+    steps_per_epoch=math.ceil(len(train_data)/options['batch_size'])
+    total_steps=options['epochs']*steps_per_epoch
+    scheduler=torch.optim.lr_scheduler.LambdaLR(optimizer,lambda step:.5*(1+math.cos(math.pi*min(step,total_steps)/total_steps)))
+    ema=copy.deepcopy(model).eval().requires_grad_(False) if options['ema_decay']>0 else None
+    global_step=0;epoch_start=0;batch_start=0;best=float('inf')
+    if state is not None:
+        model.load_state_dict(state['model']);model.to(device);optimizer.load_state_dict(state['optimizer']);scheduler.load_state_dict(state['scheduler'])
+        if ema is not None:ema.load_state_dict(state['ema']);ema.to(device)
+        global_step=state['global_step'];epoch_start=state['next_epoch'];batch_start=state['next_batch'];best=state['best_val']
+        restore_rng(state['rng'],device)
+        if args.max_steps is not None and args.max_steps<=global_step:
+            raise ValueError('Resume max_steps must exceed the saved global step')
+    metadata=collection_metadata(train_data.episodes[0].path)
+    run_kind='smoke' if args.smoke or args.max_steps is not None else ('partial_pilot' if args.allow_partial else 'formal')
+    report=dict(state='training',algorithm=model_config['algorithm'],run_kind=run_kind,device=str(device),
+        global_step=global_step,epochs_completed=epoch_start,planned_epochs=options['epochs'],data_signature=signature,
+        train_positions=train_data.audit['available_positions'],val_positions=val_data.audit['available_positions'],
+        full_coverage=train_data.audit['full_coverage'] and val_data.audit['full_coverage'],
+        resume_count=(state.get('resume_count',0)+1 if state else 0))
+    writer=None
+    before_logger=rng_state(device)
+    if not args.no_tensorboard:
+        try:
+            from torch.utils.tensorboard import SummaryWriter
+            writer=SummaryWriter(str(output/'tensorboard'))
+        except ImportError:report['tensorboard']='unavailable; JSONL metrics remain enabled'
+    restore_rng(before_logger,device)
+    def event(kind,values):
+        value=dict(kind=kind,global_step=global_step,unix_s=time.time(),**values)
+        with (output/'metrics.jsonl').open('a') as stream:stream.write(json.dumps(value)+'\n')
+        if writer:
+            for key,number in values.items():
+                if isinstance(number,(float,int)):writer.add_scalar(kind+'/'+key,number,global_step)
+    def save(next_epoch,next_batch,path=latest):
+        if source_hashes()!=frozen_sources:raise RuntimeError('Training source changed during this run')
+        checkpoint=dict(schema='yam_policy_checkpoint_v1',config=config,model=model.state_dict(),
+            ema=ema.state_dict() if ema is not None else None,optimizer=optimizer.state_dict(),scheduler=scheduler.state_dict(),
+            normalization=normalizer.stats,global_step=global_step,next_epoch=next_epoch,next_batch=next_batch,
+            best_val=best,rng=rng_state(device),data_signature=signature,training_source_sha256=frozen_sources,
+            collection_metadata=metadata,run_kind=run_kind,resume_count=report['resume_count'])
+        checkpoint['epoch_accumulator']=dict(sums=totals,samples=samples) if next_batch else dict(sums={},samples=0)
+        checkpoint_save(path,checkpoint)
+    save_epochs=training_epochs(options['epochs'],20)
+    rollout_epochs=set(range(10,options['epochs']+1,10))
+    val_generator=torch.Generator().manual_seed(seed+99999)
+    val_loader=DataLoader(val_data,batch_size=options['batch_size'],shuffle=False,num_workers=options['num_workers'],
+                          generator=val_generator,pin_memory=device.type=='cuda')
+    max_val=2 if args.smoke else args.val_batches
+    stopped=False;stop_reason=None;cursor=(epoch_start,batch_start)
+    atomic_json(output/'status.json',report)
+    try:
+        for epoch in range(epoch_start,options['epochs']):
+            model.train();generator=torch.Generator().manual_seed(seed+epoch)
+            loader=DataLoader(train_data,batch_size=options['batch_size'],shuffle=True,num_workers=options['num_workers'],
+                              generator=generator,pin_memory=device.type=='cuda')
+            previous=state.get('epoch_accumulator',{}) if state is not None and epoch==epoch_start and batch_start else {}
+            totals=dict(previous.get('sums',{}));samples=previous.get('samples',0)
+            for batch_index,batch in enumerate(loader):
+                if epoch==epoch_start and batch_index<batch_start:continue
+                if (args.max_steps is not None and global_step>=args.max_steps) or (output/'STOP_REQUESTED').exists():
+                    stopped=True;stop_reason='max_steps' if args.max_steps is not None and global_step>=args.max_steps else 'stop_requested'
+                    cursor=(epoch,batch_index);break
+                prepared=prepare_batch(batch,device,options['image_size'])
+                optimizer.zero_grad(set_to_none=True)
+                values=model.loss(prepared)
+                if not torch.isfinite(values['loss']):raise RuntimeError('Non-finite training loss')
+                values['loss'].backward()
+                norm=torch.nn.utils.clip_grad_norm_(model.parameters(),options['gradient_clip'])
+                if not torch.isfinite(norm):raise RuntimeError('Non-finite gradient norm')
+                optimizer.step();scheduler.step();global_step+=1
+                if ema is not None:update_ema(ema,model,options['ema_decay'])
+                size=len(batch['actions']);samples+=size
+                for key,value in values.items():totals[key]=totals.get(key,0.)+float(value.detach())*size
+                cursor=(epoch+1,0) if batch_index+1==len(loader) else (epoch,batch_index+1)
+                if global_step%options['log_every']==0 or global_step==1:
+                    event('train',dict(epoch=epoch+1,**{k:float(v.detach()) for k,v in values.items()},
+                        learning_rate=optimizer.param_groups[0]['lr'],gradient_norm=float(norm)))
+                    report.update(global_step=global_step,epoch_in_progress=epoch+1)
+                    atomic_json(output/'status.json',report)
+            validation=validate(ema if ema is not None else model,val_loader,device,options['image_size'],seed,max_val)
+            event('val',dict(epoch=epoch+1,**validation['metrics'],samples=validation['samples'],complete=validation['complete'],epoch_complete=not stopped))
+            if samples:event('epoch_train',dict(epoch=epoch+1,**{k:v/samples for k,v in totals.items()},samples=samples,epoch_complete=not stopped))
+            if (not stopped or run_kind=='smoke') and validation['metrics']['loss']<best:
+                best=validation['metrics']['loss'];save(*cursor,path=output/'checkpoints/best_val.pt')
+            save(*cursor)
+            if not stopped:
+                report['epochs_completed']=epoch+1
+                if epoch+1 in save_epochs or epoch+1 in rollout_epochs:
+                    path=output/f'checkpoints/epoch_{epoch+1:03d}.pt';save(*cursor,path=path)
+                if epoch+1 in rollout_epochs:
+                    requests=output/'rollout_requests';requests.mkdir(exist_ok=True)
+                    split=load_manifest(args.split_manifest)
+                    atomic_json(requests/f'epoch_{epoch+1:03d}.json',dict(schema='yam_rollout_request_v1',
+                        state='pending_runner',checkpoint=str((output/f'checkpoints/epoch_{epoch+1:03d}.pt').resolve()),
+                        split_manifest_sha256=digest(split),grid_ids=split['groups']['rollout_train']+split['groups']['rollout_val'],
+                        train_positions=16,val_positions=16,reset_strategy='fresh_process'))
+                    if options.get('rollout_enabled',False):
+                        import subprocess
+                        lock=output/'rollout_runner.lock'
+                        if not lock.exists():
+                            command=[str(ROOT/'tools/python_lab21.sh'),'-u',str(ROOT/'tools/run_policy_rollouts.py'),'--run_dirs',str(output),'--watch','--device',options.get('rollout_device','cuda:0')]
+                            if options.get('rollout_wandb',False):command.append('--wandb')
+                            with (output/'rollout_runner.log').open('a') as log:
+                                subprocess.Popen(command,cwd=ROOT,stdout=log,stderr=subprocess.STDOUT,stdin=subprocess.DEVNULL,start_new_session=True)
+            report.update(global_step=global_step,best_val_loss=best,last_validation=validation,
+                          next_epoch=cursor[0],next_batch=cursor[1])
+            atomic_json(output/'status.json',report)
+            if stopped:break
+        report.update(state='completed_smoke' if stopped and stop_reason=='max_steps' else ('stopped' if stopped else 'completed'),
+                      global_step=global_step,stop_reason=stop_reason,checkpoint=str(latest))
+        atomic_json(output/'status.json',report)
+        print(json.dumps(report,indent=2),flush=True)
+    except BaseException as error:
+        report.update(state='error',error=str(error),global_step=global_step)
+        atomic_json(output/'status.json',report)
+        raise
+    finally:
+        if writer:writer.close()
+    return report
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--config',type=Path,required=True)
+    parser.add_argument('--data_dirs',nargs='+',type=Path,required=True)
+    parser.add_argument('--output_dir',type=Path,required=True)
+    parser.add_argument('--clearance_mm',type=float,required=True)
+    parser.add_argument('--split_manifest',type=Path,default=DEFAULT_MANIFEST)
+    parser.add_argument('--device',default='cuda:1')
+    parser.add_argument('--allow_partial',action='store_true')
+    parser.add_argument('--smoke',action='store_true')
+    parser.add_argument('--resume',action='store_true')
+    parser.add_argument('--max_steps',type=int)
+    parser.add_argument('--val_batches',type=int)
+    parser.add_argument('--epochs',type=int)
+    parser.add_argument('--batch_size',type=int)
+    parser.add_argument('--num_workers',type=int)
+    parser.add_argument('--seed',type=int)
+    parser.add_argument('--backbone',choices=['resnet18','tiny'])
+    parser.add_argument('--no_tensorboard',action='store_true')
+    args=parser.parse_args()
+    if args.max_steps is not None and args.max_steps<1:parser.error('max_steps must be positive')
+    if args.val_batches is not None and args.val_batches<1:parser.error('val_batches must be positive')
+    train(args)
+
+
+if __name__=='__main__':
+    main()

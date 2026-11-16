@@ -1,0 +1,30 @@
+diff --git a/diffusion_policy/policy/diffusion_unet_image_policy.py b/diffusion_policy/policy/diffusion_unet_image_policy.py
+index 2aaf876..dae4348 100644
+--- a/diffusion_policy/policy/diffusion_unet_image_policy.py
++++ b/diffusion_policy/policy/diffusion_unet_image_policy.py
+@@ -191,7 +191,7 @@ class DiffusionUnetImagePolicy(BaseImagePolicy):
+ 
+     def compute_loss(self, batch):
+         # normalize input
+-        assert 'valid_mask' not in batch
++        valid_mask = batch.get('valid_mask')
+         nobs = self.normalizer.normalize(batch['obs'])
+         nactions = self.normalizer['action'].normalize(batch['action'])
+         batch_size = nactions.shape[0]
+@@ -236,6 +236,8 @@ class DiffusionUnetImagePolicy(BaseImagePolicy):
+         
+         # compute loss mask
+         loss_mask = ~condition_mask
++        if valid_mask is not None:
++            loss_mask = loss_mask & valid_mask.unsqueeze(-1)
+ 
+         # apply conditioning
+         noisy_trajectory[condition_mask] = cond_data[condition_mask]
+@@ -254,6 +256,6 @@ class DiffusionUnetImagePolicy(BaseImagePolicy):
+ 
+         loss = F.mse_loss(pred, target, reduction='none')
+         loss = loss * loss_mask.type(loss.dtype)
+-        loss = reduce(loss, 'b ... -> b (...)', 'mean')
++        loss = loss.sum(dim=(1, 2)) / loss_mask.expand_as(loss).sum(dim=(1, 2)).clamp_min(1)
+         loss = loss.mean()
+         return loss

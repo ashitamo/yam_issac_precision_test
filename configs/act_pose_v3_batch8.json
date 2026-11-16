@@ -1,0 +1,40 @@
+{
+  "model": {
+    "algorithm": "act",
+    "observation_horizon": 2,
+    "action_horizon": 16,
+    "backbone": "resnet18",
+    "backbone_weights": "none",
+    "hidden_dim": 256,
+    "heads": 8,
+    "layers": 4,
+    "latent_dim": 32,
+    "dropout": 0.1,
+    "kl_weight": 10.0,
+    "state_dim": 10,
+    "action_dim": 10,
+    "state_representation": "tcp_rotation6d_opening",
+    "action_representation": "base_absolute_tcp_rotation6d_opening",
+    "act_use_observation_history": true
+  },
+  "training": {
+    "epochs": 100,
+    "batch_size": 8,
+    "learning_rate": 0.0001,
+    "weight_decay": 0.0001,
+    "num_workers": 2,
+    "seed": 0,
+    "normalization": "standard",
+    "gradient_clip": 1.0,
+    "ema_decay": 0.0,
+    "image_size": [
+      180,
+      320
+    ],
+    "stride": 1,
+    "log_every": 20,
+    "rollout_enabled": true,
+    "rollout_device": "cuda:0",
+    "rollout_wandb": true
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "model": {
+    "algorithm": "dp", "observation_horizon": 2, "action_horizon": 16,
+    "backbone": "resnet18", "backbone_weights": "none", "hidden_dim": 256,
+    "channels": [128, 256, 512], "diffusion_steps": 100, "inference_steps": 10,
+    "clip_sample": true
+  },
+  "training": {
+    "epochs": 100, "batch_size": 4, "learning_rate": 0.0001,
+    "weight_decay": 0.000001, "num_workers": 2, "seed": 0,
+    "normalization": "minmax", "gradient_clip": 1.0, "ema_decay": 0.995,
+    "image_size": [360, 640], "stride": 1, "log_every": 20
+  }
+}

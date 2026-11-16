@@ -3,6 +3,23 @@ import numpy as np
 import env_config as cfg
 
 
+def position_settling_rate(history, timestamp, position, window_s):
+    """Conservative XYZ position-envelope rate, retaining a full time window."""
+    if history and timestamp < history[-1][0]:
+        history.clear()
+    sample = (float(timestamp), np.asarray(position, dtype=float).copy())
+    if history and timestamp == history[-1][0]:
+        history[-1] = sample
+    else:
+        history.append(sample)
+    while len(history) > 2 and history[1][0] <= timestamp - window_s:
+        history.pop(0)
+    span = history[-1][0] - history[0][0]
+    if span < window_s - 1e-9:
+        return float('inf')
+    return float(np.linalg.norm(np.ptp([sample[1] for sample in history], axis=0)) / span)
+
+
 def geometry_diagnostic_thresholds():
     return dict(radial_m=cfg.RADIAL_GEOMETRY_TOLERANCE_M, bottom_m=cfg.BOTTOM_GEOMETRY_TOLERANCE_M)
 
@@ -12,6 +29,26 @@ def contact_gate_pass(radial, bottom, thresholds=None):
     return bool(radial is not None and bottom is not None
         and np.isfinite([radial, bottom]).all()
         and radial <= thresholds['radial_m'] and bottom <= thresholds['bottom_m'])
+
+
+def alignment_limits(hole_radius, peg_diameter):
+    """Relaxed entry tolerance, bounded by the actual radial clearance."""
+    clearance = float(hole_radius - peg_diameter / 2)
+    if clearance <= 0:
+        raise ValueError('Alignment requires positive effective radial clearance')
+    xy = min(cfg.ALIGN_MAX_AXIS_ERROR_M, clearance * cfg.ALIGN_CLEARANCE_FRACTION)
+    tilt = min(cfg.ALIGN_MAX_TILT_DEG,
+               float(np.degrees(np.arctan2(clearance - xy, cfg.INSERTION_SUCCESS_DEPTH_M))))
+    return dict(xy_m=xy, tilt_deg=tilt, effective_radial_clearance_m=clearance)
+
+
+def insertion_release_ready(geometry, hole_radius):
+    """Depth transition; historical quality overshoot is diagnostic only.
+
+    Final release still checks the peg is inside the hole, at the bottom and
+    settled. This transition must not retain a hidden 50um hard gate.
+    """
+    return bool(np.isfinite(geometry['depth']) and geometry['depth'] >= cfg.INSERTION_SUCCESS_DEPTH_M)
 
 
 def peg_geometry(position, axis, hole_top, hole_radius, peg_diameter):

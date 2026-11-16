@@ -13,9 +13,9 @@ import env_config as cfg
 from env_task import contact_gate_pass, geometry_diagnostic_thresholds
 
 PROFILES = {
-    'baseline': dict(hz=240, peg_position=64, peg_velocity=16, scene_position=64, scene_velocity=16),
-    'half_dt': dict(hz=480, peg_position=64, peg_velocity=16, scene_position=64, scene_velocity=16),
-    'strong_solver': dict(hz=240, peg_position=128, peg_velocity=32, scene_position=128, scene_velocity=32),
+    'baseline': dict(hz=480, peg_position=192, peg_velocity=4, scene_position=192, scene_velocity=4),
+    'half_dt': dict(hz=960, peg_position=192, peg_velocity=4, scene_position=192, scene_velocity=4),
+    'strong_solver': dict(hz=480, peg_position=255, peg_velocity=4, scene_position=255, scene_velocity=4),
 }
 
 

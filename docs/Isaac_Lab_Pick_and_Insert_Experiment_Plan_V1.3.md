@@ -2,6 +2,10 @@
 
 > **研究主題（暫定）**：Investigating Precision Limitations, Overfitting, and Impedance Control in Imitation Learning for Peg-in-Hole Manipulation  
 > **更新重點**：不同 Radial Clearance 對應**不同的 Demonstration Dataset 與獨立訓練的 Policy**；不做 Multi-Clearance Training。Peg 由 Gripper 實際夾取，而非固定於末端。
+>
+> **動作格式修訂**：第一版以 **Robot BASE frame 的絕對 TCP Pose + 絕對夾爪開口** 為主要 Policy／Dataset／Simulator Action。Simulator、expert、recorder與兩層回播已實作[V2契約](CARTESIAN_ACTION_CONTRACT.md)；共用ACT／DP loader與分割v1已完成，模型訓練pipeline仍待實作。既有delta HDF5不改寫。
+>
+> **2026-11-13分割決策**：Train145／Val144棋盤交錯、中央Train；development rollout各16；最後評估全289，非獨立holdout。清單與讀取介面見[SPLITS_AND_LOADER_V1.md](SPLITS_AND_LOADER_V1.md)。
 
 ## 1. 研究目的與問題
 
@@ -37,9 +41,9 @@
 | Peg / Hole Orientation | 固定，不做姿態泛化 |
 | Target Insertion Depth | **30 mm（暫定）** |
 | Placement Error / Randomization | 第一版不加入 |
-| Policy Observation | RGB（候選：Wrist + Fixed Camera）+ Robot State；確切欄位待確認 |
-| Policy Action | 兩種 IL 共用一致的 Action Definition（候選：Cartesian Delta Pose + Gripper Command） |
-| 第一輪 Low-Level Controller | **Position Control**（具體 IK / Joint Tracking 流程待定） |
+| Policy Observation | 第一版固定 Wrist RGB + q6（rad）+ 夾爪總開口（m）；Depth／TCP量測／速度／FF／Peg-Hole真值僅診斷，不輸入Policy |
+| Policy Action | ACT／DP 共用 **絕對 TCP Pose（Robot BASE frame）+ 絕對夾爪總開口**；詳見 §2.1 |
+| 第一輪 Low-Level Controller | **Position Control**：絕對 TCP 目標 → IK → 絕對 Joint Position Targets；實作與追蹤精度須驗證 |
 
 **幾何與成功判定的最低要求：**
 
@@ -51,6 +55,37 @@
 
 Gripper 夾持幾何只需要能穩定抓取、完成 30 mm 插入且不發生非預期干涉；**不把夾持位置或 Peg 外露長度當成主要研究指標**。
 
+### 2.1 絕對動作契約與回播一致性
+
+**第一版主方案為絕對 TCP；絕對 joint angle sequence 用於低階控制診斷。** ACT／DP、expert、資料收錄、模擬器入口與回播必須遵守同一份明確版本的 action contract。
+
+| 項目 | 第一版定義 |
+|---|---|
+| TCP Action | `[x, y, z, qx, qy, qz, qw, opening]`：絕對位置、絕對姿態與絕對夾爪總開口 |
+| 座標系 | 各環境機械臂的 **BASE frame**；不包含平行環境的 world origin 平移 |
+| 單位 | 位置／開口為 m；姿態為正規化 XYZW quaternion；關節角為 rad |
+| TCP 定義 | 固定同一個 TCP frame 與 gripper-to-TCP transform，寫入 metadata |
+| 模擬器語意 | 輸入 pose 就是絕對 setpoint；不得再與當下量測 pose 相加或做 delta 累積 |
+| 下層控制 | 每個 policy tick 接受一次絕對 TCP setpoint；servo 可依即時狀態重新求 IK／追蹤，但不得把同一 action 重複積分 |
+| 低階診斷紀錄 | 每個 servo tick 實際送出的絕對 arm joint targets、夾爪 targets、時間戳，以及使用的 feedforward effort 等輸入 |
+
+若模型內部使用其他姿態表示，須透過固定、可測試的轉換還原上述絕對姿態；記錄表示法、正規化與 quaternion 符號一致化規則。安全限制須明確拒絕或記錄處理結果，分別保存 requested target、實際 accepted／issued target 與 measured state，不能把量測結果冒充 action。
+
+**兩層回播分開驗證：**
+
+1. **絕對 TCP action replay（主要驗收）**：按原 policy 時間戳播放實際接受的絕對 TCP pose／開口，走相同 IK 與控制器。可保證輸入 setpoint 序列一致；IK 結果與物理軌跡是否一致仍需量測。
+2. **絕對 joint-command replay（控制層診斷）**：按原 servo 時間戳播放實際發出的絕對關節目標及夾爪目標，略過重新求 IK；若原控制使用 feedforward effort，也須按原序列重現。這用來隔離 IK／Cartesian adapter 與物理接觸的差異，不取代主要 TCP action 驗收。
+
+回播必須核對 robot／peg 初始 pose 與 velocity（robot包含root及joints；world fixed joint不代表可以略過floating root state）、controller buffers、actuator／solver 設定、控制頻率、render／forward 時序及來源版本。以全新 simulator 程序作為可重現性的基線，再另外驗證同程序 reset 能否達到相同允收條件。
+
+**目前實作選擇：** 正式精密資料驗收以 `validate_absolute_tcp.py` 的fresh-process reset為主；
+每個收錄batch及其回播使用獨立程序，完整重建CUDA／PhysX／USD／camera／controller。
+同程序官方reset保留作對照，目前0.10mm尚未全通過，不把該失敗重標為成功。
+
+**絕對動作消除了「量測狀態不同，因此相同 delta 產生不同絕對目標」的問題；它不自動保證物理軌跡相同。** 即使關節命令相同，接觸／摩擦求解、未重設的內部狀態或數值差異仍可能影響結果。輸入一致性與輸出重現性要分別檢查，不要求以放寬成功門檻換取通過。
+
+**格式遷移要求：** 新格式使用新的 schema／action version 與 data_dir；舊 delta-action dataset 保留原標記。若以原始當時量測 pose 與 action 組合出絕對目標，須驗證與當時實際 issued target 一致；若原 HDF5 已保存實際 issued target，優先核對並使用該紀錄。不能只更改欄位名稱或 metadata 就宣稱舊資料已變成新格式。
+
 ## 3. Workspace 與 Grid
 
 | 項目 | 規劃 |
@@ -58,25 +93,36 @@ Gripper 夾持幾何只需要能穩定抓取、完成 30 mm 插入且不發生�
 | Workspace | **200 × 200 mm**（Hole Center 的 XY 範圍） |
 | Grid | **17 × 17**（289 個位置） |
 | Center-to-Center Spacing | **12.5 mm**；含區域兩端點：200/(17−1) |
-| Seen / Unseen 基本配置 | **Checkerboard Interleaved** |
-| Candidate Seen Positions | 145 |
-| Candidate Unseen Positions | 144 |
+| Train / Val 基本配置 | **Checkerboard Interleaved**，`(row+col)%2=0`為Train；中央`r08_c08`為Train |
+| Train Positions | 145 |
+| Val Positions | 144；先前草圖稱Test的棋盤位置，現在定義為Val |
 | XY Perturbation | 不加入；每次使用精確的 Grid Coordinates |
 | 前置驗證 | 先進行 YAM Reachability、Grasp / Insertion Expert 成功率檢查 |
 
 對所有 Clearances，**使用同一份 Grid 位置清單及相同 Train/Validation/Evaluation Split**，避免空間配置成為混淆因素。
 
-### 3.1 資料分割原則（待 Pilot 確認數量）
+### 3.1 資料分割原則（2026-11-13 決策，固定v1）
 
-- **Train Positions**：由 145 個候選 Seen Grid Points 中選取，收集 BC Demonstrations。
-- **Offline Validation Positions**：從上述候選集合保留**未進入訓練資料**的位置，生成獨立 Expert Demonstrations 供計算 Validation Loss。它們不應被標成已訓練過的精確位置。
-- **Seen Rollout**：從真正用於訓練的 Grid Positions 中選取，用於衡量訓練配置下的重現能力。
-- **Unseen Rollout（開發評估）**：從完全未進入 Train 的位置中選取，追蹤 Checkpoint 的空間插值表現。
-- **Final Test**：另外保留**不參與 Checkpoint 選擇**的 Unseen Positions，最後才使用。
+- **Train**：全部145個偶數棋盤位置；各位置的所有frames／episodes都只能進Train。
+- **Offline Val**：全部144個奇數棋盤位置，以這些位置的expert demonstrations計算Validation Loss；不再從145個Train位置切25點。
+- **Train development rollout**：從Train位置池固定16點，近似4×4均勻覆蓋，用於衡量已訓練位置表現。
+- **Val development rollout**：從Val位置池另外固定16點，近似4×4均勻覆蓋；兩組合計每checkpoint 32回合。
+- **全網格最終評估**：全部17×17＝289點，包含Train、Val與開發rollout位置。先固定checkpoint與比較規則，再跑完整網格，分別報告Train145／Val144／All289。
 
-**可用的第一版配置（暫定）：** 120 Train Positions、25 Offline Validation Positions；定期 Rollout 各取 12 個 Seen / 12 個 Unseen Positions。正式數量與各集合 ID 由固定 Manifest 記錄。考慮避免 Offline Validation 和 Unseen Rollout 的評估重疊；若無法完全分離，必須明確記錄兩者共用的位置，且 Final Test 必須獨立。
+唯一位置依據為 [`splits/checkerboard_v1/manifest.json`](../splits/checkerboard_v1/manifest.json)，另提供Train、Val、兩組rollout及final_all的角色清單；四公差、ACT／DP、所有seeds共用相同ID。
+Rollout以4×4理想anchor為基礎，各自在對應棋盤位置池選最近且不重複的16點，距離相同時依row、col決定；沒有用示範成功率挑位置。
+位置圖見 [grid_split.png](../splits/checkerboard_v1/grid_split.png)。v1固定後若需改位置，另建新版本，不修改既有清單。
 
-**定義限制：** Checkerboard 的 Unseen Positions 多數位於訓練位置附近，因此測試的是 **Spatial Interpolation**，不宣稱是 Workspace 外的 Extrapolation。
+**評估定義：** Val未參與optimizer更新，但其離線loss與16點rollout可參與checkpoint選擇，兩者位置重疊是此設計的一部分。
+最終289點評估不是獨立未見holdout，不能將其稱作獨立Test泛化；若看完結果繼續調參，該輪屬於開發評估。
+Checkerboard主要檢驗 **Spatial Interpolation**，不宣稱Workspace外的Extrapolation。
+
+### 3.2 ACT／DP共用資料入口
+
+`dataset_v2.AbsoluteTcpDataset`以位置manifest分Train／Val；同一位置不跨集合，不做frame-level隨機切分。
+每個dataset只接受單一公差與同一收錄來源版本，預設要求完整145／144位置；小批須明確開啟partial模式並回報缺少位置。
+兩種模型共用RGB／state／8維absolute TCP資料與時間對齊規則，observation/action horizon可配置；邊界使用padding與mask，不跨episode或讀取未來觀測。
+Normalization只由Train有效frames擬合，再供Val沿用；不包含padding或terminal observation。細節見 [SPLITS_AND_LOADER_V1.md](SPLITS_AND_LOADER_V1.md)。
 
 ## 4. RQ1 — 不同 Clearance 使用獨立 Dataset 與獨立訓練
 
@@ -139,7 +185,7 @@ Gripper 夾持幾何只需要能穩定抓取、完成 30 mm 插入且不發生�
 | Train / Validation Loss | 每 Epoch 記錄 |
 | Checkpoint Save | 每 **5%** Training Progress（5%、10%……100%） |
 | Rollout Evaluation | 每 **10%** Training Progress（10%、20%……100%） |
-| 定期 Rollout Positions | 暫定 **12 Seen + 12 Unseen**；所有 Checkpoints 固定同一份名單 |
+| 定期 Rollout Positions | 固定 **16 Train + 16 Val**，共32回合；所有Checkpoints使用同一份v1名單 |
 
 **百分比優先於固定 Step 數：**
 
@@ -171,9 +217,9 @@ S_{\mathrm{eval},k}\approx \frac{k}{10}S_{\mathrm{total}},\quad k=1,\ldots,10
 1. Training / Validation Loss vs Training Progress。
 2. Seen / Unseen Pre-Insertion XY Error vs Training Progress。
 3. Seen / Unseen Task Success vs Training Progress。
-4. 最佳 Validation-Loss Checkpoint、Late Checkpoint、Best Development-Rollout Checkpoint 在**獨立 Final Test** 上的比較。
+4. 預先選定的最佳Validation-Loss、Late、Best Development-Rollout Checkpoint，在**全網格289點最終評估**上的比較；相同checkpoint可去重。
 
-**評估避免洩漏：** 定期 Unseen Rollout 若被用來選 Checkpoint，就屬於 Development Evaluation，**不可再當最終測試集**。
+**評估解讀：** 定期Val rollout是Development Evaluation。最終全網格也包含這些位置，須明確列出重疊與Train／Val子組，不宣稱為獨立holdout。
 
 ## 6. RQ3 — Position Control vs Cartesian Impedance Control
 
@@ -182,7 +228,7 @@ S_{\mathrm{eval},k}\approx \frac{k}{10}S_{\mathrm{total}},\quad k=1,\ldots,10
 | 控制條件 | Position Control | Cartesian Impedance Control |
 |---|---|---|
 | Policy Weights | 相同 | 相同 |
-| Policy Observation / Action | 相同 | 相同 |
+| Policy Observation / Action | 相同；絕對 TCP Pose + 絕對夾爪開口 | 相同；絕對 TCP Pose + 絕對夾爪開口 |
 | Peg/Hole Geometry | 相同 | 相同 |
 | Initial Conditions | 相同 | 相同 |
 | Free-Space Tracking | 先調校／驗證 | 先調校／驗證 |
@@ -193,6 +239,8 @@ S_{\mathrm{eval},k}\approx \frac{k}{10}S_{\mathrm{total}},\quad k=1,\ldots,10
 **必要前置條件：** 確認 YAM 的 Isaac Lab 資產與 Actuator 模型支援所需的 Torque / Effort Command；若無法實作真正的 Cartesian Impedance，不能僅把 Position PD 改名稱當成阻抗控制。
 
 **解讀注意：** Controller 切換可能改變 Closed-Loop State Distribution，不能直接把全部改善歸因於「定位能力提高」。
+
+RQ3 固定的是 Policy 的絕對 TCP 動作語意與推論流程，兩種控制器可產生不同的關節／effort 命令。絕對 joint-command replay 屬於 Position Control 的診斷工具，不用來替代 RQ3 的 Policy rollout。
 
 ## 7. Scripted Expert 與資料收集
 
@@ -210,9 +258,11 @@ S_{\mathrm{eval},k}\approx \frac{k}{10}S_{\mathrm{total}},\quad k=1,\ldots,10
 
 - Expert 可以使用 Ground-Truth Peg/Hole Pose 產生動作，但 **Policy Observation 不應包含 Expert 專用的 Ground-Truth Hole Pose**。
 - 同一 Grid Position、同一初始狀態、同一 Deterministic Scripted Expert 下，不要重複製作完全相同的示範充數。
-- 不同 Clearances **各建獨立 Dataset**，但盡量讓 Train/Validation Position IDs 一致。
+- 不同Clearances **各建獨立Dataset**，Train／Val／rollout／final位置ID一律使用同一份v1清單。
 - 收集到的 Demonstrations 需標記 `clearance_mm`、`peg_diameter_mm`、`grid_id`、`episode_success`、`seed`、`initial_state`。
-- **暫定每 Training Position 1 筆**，但約 120 筆示範是否足以訓練影像式 ACT / DP 尚未證實；若 Pilot 失敗，先檢查示範有效性、Action/Observation 設定及資料多樣性，再決定是否需要增加資料。
+- 新收錄以 §2.1 絕對 TCP action 為主；同步保存 requested／issued TCP targets、servo 絕對 joint targets、控制輸入、量測狀態與各自時間戳。ACT／DP loader 必須核對 schema 與 action version，禁止默默混合 absolute 與 delta 標籤。
+- 驗證絕對 TCP replay 與低階 joint-command replay，分別報告 setpoint 一致性、追蹤誤差、實際任務成功與接觸幾何。獨立回播結果不能覆寫原始任務失敗標籤。
+- **暫定每位置1筆**：每公差145筆Train＋144筆Val，共289筆；145筆訓練示範是否足夠尚未證實。若Pilot失敗，先檢查示範、動作／觀測與多樣性，再決定是否擴充。
 
 ## 8. 實驗執行順序與預算
 
@@ -221,6 +271,7 @@ S_{\mathrm{eval},k}\approx \frac{k}{10}S_{\mathrm{total}},\quad k=1,\ldots,10
 - 完成 YAM / Gripper / Ø32 Workpiece / Peg-Hole 幾何。
 - 實作 Pick-and-Insert Scripted Expert。
 - 驗證 Reachability、成功判定與 0.50 mm Clearance 的接觸穩定性。
+- 完成絕對 TCP action contract 的程式／schema 遷移，核對 Simulator 實際收到的目標，通過兩層回播與 reset 對照。
 
 ### Phase 1 — 0.50 mm Pilot
 
@@ -234,13 +285,14 @@ S_{\mathrm{eval},k}\approx \frac{k}{10}S_{\mathrm{total}},\quad k=1,\ldots,10
 - 每 5% Save，每 10% Rollout。
 - 依 Clearance 分析精度限制及訓練過程表現。
 
-**若所有 24 個 Runs 都採用 10 次 Checkpoint Rollout、每次 24 Positions：**
+**若所有24個Runs都採用10次Checkpoint Rollout、每次32個Positions：**
 
 \[
-24\times10\times24=5{,}760\ \text{Rollouts}
+24\times10\times32=7{,}680\ \text{Rollouts}
 \]
 
-此數字僅為**定期評估**，不含 Expert、Pilot、Final Test、RQ3。可利用較少的 Checkpoint Development 評估先篩選，再對重要 Checkpoints 完整評估，以控制成本；不要把所有評估條件一次展開。
+此數字僅為**定期評估**，不含Expert、Pilot、epoch0基線、全網格最終評估及RQ3。
+若每run只評估1個固定checkpoint，24×289＝6,936個最終回合；若比較3個不同checkpoint，最多20,808個，重複checkpoint可去重。
 
 ### Phase 3 — RQ3 Controller Comparison
 
@@ -271,8 +323,12 @@ S_{\mathrm{eval},k}\approx \frac{k}{10}S_{\mathrm{total}},\quad k=1,\ldots,10
 
 - [ ] 完成 Pick-and-Insert Scripted Expert。
 - [ ] 確認 Expert 在 0.50 mm 下穩定成功。
-- [ ] 決定 Camera、Observation Fields、Policy Action Definition（包含 Gripper Command）。
-- [ ] 固定 Train / Offline Validation / Development Rollout / Final Test Grid Manifests。
+- [x] 固定第一版Wrist RGB＋q6＋總開口；診斷／privileged欄位不進Policy。
+- [x] 決定主要 Policy Action：BASE frame 絕對 TCP Pose + 絕對夾爪總開口（規劃決策完成）。
+- [x] 實作絕對 TCP simulator／expert／recorder 共用契約與 V2 schema。
+- [x] 實作ACT／DP共用V2 loader：核對版本、frame、時間、split，提供horizon／padding／mask與Train-only normalization；模型training pipeline仍待實作。
+- [x] 保存每個servo tick的絕對joint targets／FF／drive limits，完成兩層回播與reset對照；正式fresh-process小批四公差通過，同程序0.10mm仍3/4，詳見[驗證報告](ABSOLUTE_TCP_V2_VALIDATION.md)。
+- [x] 固定v1 Train145／Val144／development16＋16／final全289的位置manifests，附位置圖。
 - [ ] 收集 `dataset_c0p50`，輸出 HDF5（或模型所需格式）。
 - [ ] 檢查影像、Robot State、Action Timestamp 與成功標記。
 - [ ] Pilot 通過後，建立 `dataset_c1p00`、`dataset_c0p25`、`dataset_c0p10`。
@@ -284,8 +340,8 @@ S_{\mathrm{eval},k}\approx \frac{k}{10}S_{\mathrm{total}},\quad k=1,\ldots,10
 - [ ] 確認 100 Epochs / Dataset Size 足以產生有意義的 Learning Curve。
 - [ ] 每 5% Save Checkpoint、每 10% Rollout 的排程與 Logging。
 - [ ] 計算 Pre-Insertion XY Error、Grasp / Insertion / Task Success。
-- [ ] 固定 12 Seen + 12 Unseen Development Rollout Initial States。
-- [ ] 確立獨立 Final Test，不能拿 Development 評估結果當最終測試。
+- [x] 固定16 Train＋16 Val development位置ID；模型rollout runner仍待實作。
+- [x] 確立全網格289點最終評估定義，明列Train／Val／development重疊；不稱獨立holdout。
 - [ ] 正式執行 4 Clearances × 2 Policies × 3 Seeds。
 
 ### D. Analysis & Controller
@@ -293,7 +349,7 @@ S_{\mathrm{eval},k}\approx \frac{k}{10}S_{\mathrm{total}},\quad k=1,\ldots,10
 - [ ] RQ1：比較各 Clearance 的 Task Success、Insertion Success、XY Error。
 - [ ] RQ2：繪製 Train/Val Loss 與 Seen/Unseen Precision 的 Checkpoint Curves。
 - [ ] RQ2：檢查是否真正出現可支持 Overfitting 的 Train/Val 分歧。
-- [ ] RQ2：分析 Best Val Loss / Late / Best Development Rollout 的獨立 Final Test。
+- [ ] RQ2：分析預先選定Best Val Loss／Late／Best Development Rollout的全網格最終評估，分列Train／Val／All。
 - [ ] 確認 Cartesian Impedance Controller 的實際 Torque/Effort 支援與調校。
 - [ ] RQ3：固定 Policy Checkpoints 比較 Position / Cartesian Impedance。
 - [ ] 必要時補充 Contact Force、Tracking Error、Failure Type 診斷。
@@ -303,11 +359,34 @@ S_{\mathrm{eval},k}\approx \frac{k}{10}S_{\mathrm{total}},\quad k=1,\ldots,10
 
 | 類型 | 項目 |
 |---|---|
-| **已決定** | 三個 RQs；Pick-and-Insert；圓柱 Workpiece Ø32 × 32 mm；Ø10 Hole 為主；四個 Clearance 各自建立 Dataset 並獨立訓練；200 × 200 mm、17 × 17 Grid；不加入 Placement Error；100 Epochs 作為初始預算；每 5% Save、每 10% Rollout |
-| **初步暫定** | Peg Initial Pose；Target Insertion Depth 30 mm；Camera / Observation / Action；Position Controller 實作細節；Train 120 / Validation 25；12 Seen + 12 Unseen 定期 Rollout；3 Seeds |
-| **需先驗證** | YAM Gripper / Torque Control 可行性；Contact Solver 在 0.10 mm Clearance 的可靠性；約 120 筆示範是否足以訓練；100 Epochs 是否足夠；Peg 真正能被夾持並完成插入 |
+| **已決定** | 三個 RQs；Pick-and-Insert；圓柱 Workpiece Ø32 × 32 mm；Ø10 Hole 為主；四個 Clearance 各自建立 Dataset 並獨立訓練；200 × 200 mm、17 × 17 Grid；不加入 Placement Error；主要 Action 為 BASE frame 絕對 TCP Pose + 絕對夾爪開口，另保存 servo 絕對 joint targets 作診斷；100 Epochs 作為初始預算；每 5% Save、每 10% Rollout |
+| **初步暫定** | Peg Initial Pose；Target Insertion Depth30mm；Position Controller實作細節；3 Seeds；模型horizons與架構超參數 |
+| **分割與輸入已固定v1** | Train145／Val144交錯，中央Train；development各16；最終全289；Wrist RGB＋q6＋開口；8維BASE absolute TCP，共用loader |
+| **需先驗證** | YAM Gripper／Torque Control可行性；0.10mm全網格可靠性；145筆Train示範與100 Epochs是否足夠；模型rollout與全網格評估runner |
 | **目前不做** | Multi-Clearance Training；額外 Placement Error；Orientation Generalization；Cross-Embodiment；將 Ø16 Hole 納入第一輪 |
 
 ---
 
 **執行原則：** 先做 **Ø10 Hole、0.50 mm Radial Clearance、Position Control 的完整 Pilot**，再擴充不同 Clearances，並使用同一批訓練所得 Checkpoints 同時回答 RQ1 與 RQ2；最後挑選少數代表性模型進行 RQ3 Controller Comparison。
+
+
+### 官方 policy 實作與啟動收錄（2026-11-13）
+
+依使用者指定，ACT／DP 必須以官方 Git 原始碼修改；禁止以自行重寫模型作為正式實驗基線。
+固定 commit、適配範圍、訓練入口及差異見 [TRAINING_V1](TRAINING_V1.md)。
+ACT 保留官方單幀觀測，DP 使用兩幀；兩者共用 RGB／q6／開口與 8 維絕對 TCP 目標，
+此觀測歷史差異須記錄於結果，不能宣稱架構或超參數完全一致。
+0.50mm 先收固定32點並要求全部成功，再擴至289；收錄狀態見 [COLLECTION_V1](COLLECTION_V1.md)。
+目前僅完成訓練程式工程驗證；100 epochs、3 seeds、其餘公差與 closed-loop rollout runner 仍未完成。
+
+
+最新學習介面V3：依使用者要求，ACT／DP均為320×180、history2、實測TCP pose10輸入與rotation6D動作10輸出；
+舊run已保存停止，新GPU1雙模型run為outputs/policy_pose_v3_c0p50_seed0_20261113_001。
+規格與驗證見 [POLICY_INTERFACE_V3](POLICY_INTERFACE_V3.md)；較早joint-state／ACT單幀描述屬舊版本紀錄。
+
+
+2026-11-14使用者最新驗收決策：全程50µm幾何超界改品質警告，任務成功與品質分開；
+對位採有效間隙自適應寬鬆門檻（一般100µm／0.2°，0.10mm約46µm／0.088°）。
+最終孔內、插入深度、開爪、落底／穩定仍保留。長程訓練與收錄維持停止，舊資料不改標。
+已用新來源獨立小量驗證，規格與結果見 [TASK_ACCEPTANCE_WARNING_V4](TASK_ACCEPTANCE_WARNING_V4.md)。
+注意舊collection producer hash已不同，不可直接以新來源resume舊campaign混入同版。

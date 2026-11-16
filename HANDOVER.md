@@ -1,8 +1,44 @@
 # YAM Pick-and-Insert 交接
 
-更新：2026-11-12。目標機：Ubuntu 22.04、RTX 4090 ×2。
-**這是文件交接，不代表 Ubuntu 安裝／雙卡驗證已完成。收集目前按要求停止。**
+更新：2026-11-13。目標機：Ubuntu22.04、RTX4090×2。
+**最新授權：並行架設官方 Git ACT／DP 訓練及開始收資料。0.50 mm 收錄已啟動，container 中斷後續收；模型僅短訓練驗證，未完成正式 100 epochs。**
 日常指令保留在 [README](README.md)；本文件說明版本、設計、資料與風險。
+
+## Absolute TCP V2（目前優先資訊）
+
+- 正式精密驗收使用 `validate_absolute_tcp.py`：收錄程序退出→全新程序TCP回播。這是完整process reset；同程序0.10mm仍有失敗，另外保留診斷，不宣稱已修成完全重現。
+- 四公差各原始4/4、fresh TCP回播4/4，這批位置／姿態差皆0；原始16筆V2資料與核心來源指紋已稽核。CPU80測試通過。
+- 主要入口 `CartesianYamEnv` 接受 BASE xyz／XYZW quaternion／總開口共8維；V1 delta 僅由 `DeltaCartesianYamEnv` 明確解讀。
+- 預設整批 reset 呼叫官方 `SimulationContext.reset(soft=False)`，再恢復資產（包括floating articulation的root pose／velocity）、控制器、任務與相機狀態；局部 reset 需明確選 `state`。
+- 新收錄為 V2 HDF5，包含 accepted／requested TCP、實際 servo 原生8關節 targets、FF與drive limits；回播拒絕來源 fingerprint 不一致。
+- 共同設定改為 TGS192/4、插入5mm/s、開口10mm/s漸進卸載。Arm PD400/40、重力補償、10Nm總預算、每指1.5N及50µm接觸門檻保留。
+- 物理480Hz、servo240Hz；scene與peg啟用CCD，處理放開後落底的短暫離散碰撞穿透。
+- Peg關閉sleep／stabilization；插入→開爪使用既有50µm接觸預算與≥30mm深度，最終成功門檻不變。
+- [新版驗證報告](docs/ABSOLUTE_TCP_V2_VALIDATION.md)、[動作契約](docs/CARTESIAN_ACTION_CONTRACT.md)、[資料格式](docs/DATASET_SCHEMA_V2.md)。共用 loader 與官方 Git ACT／DP 訓練入口已完成；正式訓練與289點 learned-policy 驗證仍待後續。
+
+## 分割與loader（2026-11-13新增，優先於下方歷史狀態）
+
+- `splits/checkerboard_v1/manifest.json`：Train145／Val144，中央Train；development各16，全網格final289；四公差共用。
+- `dataset_v2.AbsoluteTcpDataset`：按grid分割、V2／clock／control完整性檢查；ACT／DP共用可配置windows與padding masks，僅RGB／q6／開口進policy。
+- `Normalizer`僅由Train有效frames擬合，供Val沿用；預設要求全位置覆蓋，小批須明確allow_partial。
+- 支援worker episodes與campaign cases，明確解析published引用；不掃入重試、pending或原始失敗作示範。
+- 舊 frozen 小批4個位置皆Train；新 0.50mm campaign 已包含 Train／Val，恢復當下20/20成功（10／10）。即時狀態見 campaign/status.json。
+- 使用方式與位置圖見[分割／loader說明](docs/SPLITS_AND_LOADER_V1.md)。原HDF5／manifest仍保留unassigned，以外部v1清單讀取分割。
+
+## 舊 delta 版 Ubuntu 接手驗證（歷史保留）
+
+已按本次使用者授權執行小批驗證，**未恢復舊 campaign 或啟動全網格**。
+Ubuntu 550／4090×2 已完成啟動、reset、Jacobian、相機與雙程序小批；
+1.00／0.50 mm 四環境原始回合與回播通過，0.25 mm 原始回合與全新程序回播通過。
+0.10 mm 四環境僅 3/4 原始成功，遠角插入逾時，尚不可正式擴收。
+
+基線改為 TGS 64/4（velocity 上限 4）、10 mm/s 插入；arm PD 仍 400/40，
+力矩、夾爪力量、質量、摩擦與 0.050 mm 幾何門檻不變。
+落底穩定使用 50 ms 位置 envelope rate，原生速度保留；同程序 reset 回播仍有暖狀態敏感性。
+
+詳細證據、未採用候選與限制見 [Ubuntu 驗證報告](docs/UBUNTU_LAB21_VALIDATION.md)；
+本機以 `./tools/python_lab21.sh` 執行，見 [runtime 說明](docs/UBUNTU_LAB21_RUNTIME.md)。
+下方 Windows 與 main 記錄保留為歷史，不代表新版設定已全面認證。
 
 
 ## 0. Isaac Lab 2.1 相容分支（本分支優先資訊）
@@ -14,7 +50,7 @@
 - 安裝指令見 README。不要在現有 Python 3.12 環境覆蓋安裝，不用容器繞過 host driver 限制。
 - 本機已另建 Windows `env_yam21`；62 個 CPU 測試通過，另完成下述原生測試。Ubuntu 仍未實測。
 - 後文原有 104 回合資料、效能數字、0.10 mm 接觸驗證均是 **main 歷史證據**，未移植認證。
-- 不自動恢復收集、不修改既有 data/checkpoint。相容版必須用全新 data_dir。
+- 舊版資料不覆寫；本次已授權的新 V2 campaign 可經來源與完整性核對後 --resume，保留 partial／失敗檔。
 
 ### 實作差異與 review 重點
 
@@ -245,12 +281,12 @@ test_*.py 為手動模擬驗證；unit_test/unittest_*.py 為 CPU 測試，無�
 ## 7. 控制、座標與物理契約
 
 - SI：m、rad、s；pose quaternion XYZW，action 不是 Euler。
-- Cartesian action：[dp_BASE(3), drotvec_BASE(3), 總開口絕對值(1)]。
-  p*=p_measured+dp，R*=Exp(dr)@R_measured，目標每 policy tick 只組合一次。
-- policy／相機 30 Hz；物理 240 Hz；servo 240／120／60 Hz，預設 240。
+- 主要 Cartesian action：`[x,y,z,qx,qy,qz,qw,opening]`，BASE 絕對 pose＋總開口。
+  accepted pose 直接作為 setpoint，與 measured state 分開。舊 V1 delta adapter 保留供歷史回播。
+- policy／相機 30 Hz；物理 480 Hz；servo 240／120／60 Hz，預設 240。
   drive 每物理步作用，重力 FF／joint target 按 servo 更新並保持。
-- action norm 上限：平移 20 mm，rotvec 0.2 rad。policy 越界拒絕；
-  expert 另有顯式 reference governor，記錄的是實際發出的限制後 action。
+- V2 拒絕非有限值、非單位 quaternion、位置各軸超過±2m或開口越界；
+  位置範圍是單位／輸入檢查，並非可達性保證。20mm／0.2rad增量限制只適用V1。
 - TCP 在 gripper local [0,0,0.14472] m，姿態沿用 gripper，不是單指尖。
 - arm 10 Nm／3 rad/s、Kp 400／Kd 40。PD 額度預留 gravity FF，不能簡單
   把額外重力 effort 加到已滿的 10 Nm drive 上。
@@ -272,12 +308,12 @@ test_*.py 為手動模擬驗證；unit_test/unittest_*.py 為 CPU 測試，無�
 公差指單側 radial clearance：(hole diameter - peg diameter)/2。
 nominal hole 10 mm，四種 peg diameter 為 8／9／9.5／9.8 mm，長 50 mm、25 g。
 STL 孔為多邊形，內切半徑約 4.992667 mm，effective clearance 略小於 nominal。
-17×17、200×200 mm、間距 12.5 mm；中心 r08_c08，候選棋盤格標籤不是正式 split。
+17×17、200×200mm、間距12.5mm；中心r08_c08。原geometry manifest仍為candidate標籤，正式角色以`splits/checkerboard_v1`為準。
 
 HDF5 有 T actions／T+1 observations；RGB uint8、axial depth float32 m、
 depth_valid mask。policy 白名單是 RGB、q6、總開口；privileged 真值僅給 expert，
 不是因為被存檔就可當 policy input。相機為理想 pinhole D405，沒有 stereo／噪聲模型。
-raw schema 名稱仍含 pilot_v1，並非已提供 ACT／DP loader。
+目前主要raw schema為`yam_absolute_tcp_rgbd_v2`，共用reader為`dataset_v2.py`；舊pilot_v1資料仍保持原格式，不當成V2輸入。
 
 固定孔位 worker 使用 barrier reset；--all_grid 才分批新建場景換孔位，避免在
 運行中移動靜態 collider。四種公差交錯、各 289 案，共 1,156 案。
@@ -286,8 +322,8 @@ raw schema 名稱仍含 pilot_v1，並非已提供 ACT／DP loader。
 連續三次沒有新完成回合會停；來源／資產改動、低空間或 stop marker 也會停。
 磁碟保留 20 GB，啟動下一批另要求最壞情況 RGB-D 空間；不會刪舊資料騰空間。
 
-worker 的 manifest 用 episodes；campaign 各 dataset manifest 用 cases，
-內含 pending／success／task_failure。不要用同一段 loader 假設兩者格式相同。
+worker manifest用episodes；campaign各dataset manifest用cases，含pending／success／task_failure。
+新loader明確分流兩種格式，按campaign公開reference找worker檔案，不把cases當episodes或掃入重試資料夾。
 保留所有失敗、partial、log，但不要當成成功 demonstration。
 --replay 通過門檻為任務成功與最大 TCP 差 ≤3 mm，並非 bitwise deterministic，
 也不能把全軌跡最大 TCP 差直接當最終插入誤差。
@@ -335,3 +371,95 @@ Ubuntu 長任務建議放在新開的 tmux session，另存 log；SSH 斷線不�
 現有 3060 測試時間不能直接套用到 4090×2，應重新量測含相機與寫檔的成功吞吐。
 詳細舊測試見 docs/EXPERT_SPEED_VALIDATION.md、PRECISION_SUBSET_RESULT.md、
 REPEATED_ROLLOUT_VALIDATION.md；版本舊的結果不自動代表新機驗收通過。
+
+## 官方 policy 與現行收錄
+
+參考 [TRAINING_V1](docs/TRAINING_V1.md) 與 [COLLECTION_V1](docs/COLLECTION_V1.md)。
+官方 Git commit 固定於 third_party/policies.lock.json，修改以 patch 保存，入口不再使用自行實作模型。
+GPU 0 收資料；GPU 1 驗證訓練。rollout_requests 尚為 pending_runner，不能算完成閉迴路評估。
+
+
+## 背景訓練與全網格擴收已啟動（2026-11-13）
+
+使用者明確要求 GPU 分工：GPU 1 官方 ACT → DP seed0 全尺寸100epoch pilot queue，
+GPU 0 續收0.50mm 17×17。進度分別見：
+`temp/deferred/policy_pilot_c0p50_seed0_20261113_001/status.json`、子目錄 act/status.json／dp/status.json，
+以及 `data/c0p50_checkerboard_20261113_001/status.json`。
+訓練固定31成功回合（Train15／Val16），不隨新收錄增加資料；DP初始為queued，ACT完成後自動啟動。
+expert r16_c00 在 align 滑移超過2mm門檻而停，尚未定位物理根因；失敗不改標。
+依新授權覆核 failed pilot 後允許擴收，但 gate 保留failed，續收命令必須帶
+`--continue_after_pilot_failure`；supervisor-only版本鏈已有記錄，producer不變。
+尚未完成100epochs或learned-policy閉迴路rollout runner，不將背景啟動視為實驗完成。
+
+
+2026-11-13 後續使用者要求 DP 立即訓練，已由 `tools/manage_parallel_pilots.py`
+接手 supervisor，GPU 1 改為 ACT 與 DP 並行。ACT 原程序與進度保留，DP 已開始更新；
+GPU 0 持續收資料。既有 status.json 及 `tools/monitor_jobs.py --watch` 都可查看兩者。
+舊排隊 supervisor 已僅終止其本身，避免 ACT 完成後再次啟動 DP；切換前狀態保留於
+queue/sequential_status_before_parallel.json。兩模型仍使用固定 Train15／Val16、seed0、100epochs。
+
+
+## 最新收錄來源切換：2mm警告／中央初姿態（2026-11-13）
+
+舊campaign已停止在112回合，原資料保留。依使用者授權改2mm為警告，沒有放寬最終插入幾何門檻。
+新配置中央TCP=[0.265,0.065,0.14]m朝下、LZF壓縮；原失敗同四位置驗證4/4、110個CPU測試通過。
+GPU0新全網格收錄位於 `data/c0p50_warning_center_checkerboard_20261113_001`，仍4環境。
+監控 tools/monitor_jobs.py 預設已更新；GPU1 ACT／DP並行訓練不受影響，仍固定原Train15／Val16。
+新舊資料source fingerprint不同，不混入既有訓練或覆寫舊失敗紀錄。
+效能改善實測及總耗時未加速的限制，見 docs/COLLECTION_PERFORMANCE_V2.md。
+
+
+2026-11-13 已啟動真實learned-policy兩點小量rollout，非完整32點評估；狀態已加入監控。
+實作、取樣定義與來源差異見 [ROLLOUT_PREVIEW_V1](docs/ROLLOUT_PREVIEW_V1.md)。
+
+
+最新學習介面V3：依使用者要求，ACT／DP均為320×180、history2、實測TCP pose10輸入與rotation6D動作10輸出；
+舊run已保存停止，新GPU1雙模型run為outputs/policy_pose_v3_c0p50_seed0_20261113_001。
+規格與驗證見 [POLICY_INTERFACE_V3](docs/POLICY_INTERFACE_V3.md)；較早joint-state／ACT單幀描述屬舊版本紀錄。
+
+
+最新四公差排程已啟動：0.50mm289/289全成功並以完整Train145／Val144訓練，
+GPU0依序收1.00／0.25／0.10mm，GPU1依序跑各公差ACT＋DP seed0／100epochs。
+主管狀態在outputs/multiclearance_pose_v3_20261113_001/status.json，詳見 [排程說明](docs/MULTICLEARANCE_PIPELINE_V1.md)。
+
+
+最新資源模式：使用者要求顯存允許時跨公差並行，已由tools/run_clearance_campaigns_parallel.py接手。
+GPU0同時1.00＋0.25mm各4環境，GPU1同時0.10mm四環境與0.50mm ACT/DP，總12收錄環境。
+資料完成後其他訓練pairs也可在顯存門檻內並行；原PID／進度未重啟。
+總狀態與原監控路徑不變；見docs/MULTICLEARANCE_PIPELINE_V1.md的最新並行段落。
+
+
+2026-11-14使用者最新驗收決策：全程50µm幾何超界改品質警告，任務成功與品質分開；
+對位採有效間隙自適應寬鬆門檻（一般100µm／0.2°，0.10mm約46µm／0.088°）。
+最終孔內、插入深度、開爪、落底／穩定仍保留。長程訓練與收錄維持停止，舊資料不改標。
+已用新來源獨立小量驗證，規格與結果見 [TASK_ACCEPTANCE_WARNING_V4](docs/TASK_ACCEPTANCE_WARNING_V4.md)。
+注意舊collection producer hash已不同，不可直接以新來源resume舊campaign混入同版。
+
+
+2026-11-14：W&B六個重要run已上雲並讀回驗證；smoke／暫緩產物移至temp，outputs保留重要結果。
+原7個失敗grid均已有成功新回合，替換表獨立保存，沒有重收整張網格或改舊標籤。
+目前長程訓練仍停止；詳細網址／操作見 [WANDB_AND_OUTPUTS](docs/WANDB_AND_OUTPUTS.md)。
+
+
+2026-11-14已按使用者要求啟動198位置選擇性補收：0.25mm1點＋0.10mm197點；
+前七個失敗點的成功重收保留，其他成功位置不重跑。GPU0補完0.25後與GPU1一起收0.10，
+新失敗另存並最多嘗試3次，模型訓練未恢復。狀態為outputs/collection_completion_v4_20261114_001/status.json。
+詳細覆蓋／版本／監控見 [COLLECTION_COMPLETION_V4](docs/COLLECTION_COMPLETION_V4.md)。
+
+### 2026-11-14: real periodic learned-policy rollout
+
+See [docs/POLICY_ROLLOUT_V4.md](docs/POLICY_ROLLOUT_V4.md). Batch8 ACT/DP configs now evaluate the fixed 16 Train + 16 Val positions every ten epochs, via fresh 4-env batches on GPU0 with GPU locking, memory admission, timeout/watchdog, immutable checkpoint validation and grouped W&B rollout curves. Actual ACT/DP 2-point 1-second smoke checks passed; these are not full32 success results. New 0.50mm batch8 training runs were launched on GPU1 under `outputs/batch8_rollout_v4_c0p50_seed0_20261114_001`. Collection completion supervisor remains active and producer sources were not changed. Old stopped weights deleted (90 files / 33.59GiB), preserving audit/metrics; old resume instructions requiring deleted checkpoints are obsolete.
+
+Collection completion update: supervisor `outputs/collection_completion_v4_20261114_001/status.json` is now `completed`, 198/198 target positions newly accepted, zero failed attempts in this completion run. Coverage manifest has all four clearances at 289/289; this aggregates retained original successes and explicitly indexed replacement/completion episodes, not a claim that every original attempt succeeded.
+
+### 2026-11-15: single-expert performance audit
+
+See [docs/SINGLE_EXPERT_PERFORMANCE_V1.md](docs/SINGLE_EXPERT_PERFORMANCE_V1.md) and `outputs/reports/single_expert_performance_20261115.json`. Single centre expert with camera, GPU1 temporarily isolated from training:0.50mm19.244s simulated takes149.2s wall; native physics step~77% of total. Final conservative changes in `env_yam.py` combine action-validation synchronization, cache fixed hole coordinates, and hoist servo-loop invariants; all checks/physics/control/data definitions remain. Full original/final0.50 and0.10mm runs both succeed and1153 boundary action/TCP/joint/peg trace samples match bitwise;37 tests pass. Overall speed remains effectively unchanged (~0.12–0.13 real time), so do not claim the speed issue is solved. Host-cache, scene-query, thread and GPU-partition candidates were rejected/reverted. Isolated solver16/CPU alternatives are faster but numerically different and were not adopted. No datasets were recollected or rewritten. Tests and source snapshots remain under `temp/simulation_speed_20261115/`; ACT/DP training was resumed in place after controlled measurements.
+
+### 2026-11-15: bounded CPU replay/model probe
+
+See [docs/CPU_BACKEND_COMPATIBILITY_V1.md](docs/CPU_BACKEND_COMPATIBILITY_V1.md), `outputs/reports/cpu_backend_compatibility_20261115.json`. CPU recorded-TCP replay:7/8 success across4 clearances/4 unique positions; all central samples pass but0.50mm/r16_c00 loses the peg. The same episode succeeds in a one-env GPU control, so CPU is not promoted as a drop-in replacement. ACT/DP epoch080 actual CPU-physics rollouts were limited to ONE central position each (not289):60s simulated takes~103/~116s wall, both timeout. Model failures are not a matched GPU/CPU policy comparison. Rendering/inference run onGPU1 after an initialGPU0 VRAM initialization failure. No source recordings or labels were changed; no recollection. Strict replay utility unchanged. Existing training/formal GPU rollout continue. New evaluation options separate physics/policy/render devices and record phase timing; defaults keep formal GPU behavior. All raw probes remain under `temp/backend_compatibility_20261115_001`.
+
+### 2026-11-15: concrete Train-position policy failure diagnosis
+
+See `outputs/reports/policy_failure_r08c08_20261115.md` / `.json` / `.png`. Fixed r08_c08 Train centre,0.50mm, epoch040 ACT/DP,10 simulated seconds. Valid GPU1 traces: ACT lifts/transports but peg tilt0.685deg at7s; its targetXY drifts during descent and peg-axis error reaches1.848mm at8s (recorded expert0.026mm), then peg overturns. DP transfer targets drift toward a wrong workspace corner; axis error114mm at7s, then peg drops. Original expert TCP-action positive control progresses into insertion; maxTCP difference0.0859mm and maxpeg-centre difference0.2613mm from the recording, so not bitwise replay. Recorded-observation median alignment XY action error at epoch40 is~0.55mm for both models. DP80 offline improves to0.106mm, but no new closed-loop80 result is claimed. Normalizer/rotation6D roundtrip and TF32 probes do not explain the large runaway. Visibility audit conservatively finds6/145 Train workpiece AABBs out of view before transfer; centre is visible, so this is not a universal explanation. Failed GPU0 diagnostic attempts had CUDA/memory errors and were excluded;67 formal logs scanned clean. Temporary GPU0 rollout pause ended and original evaluation resumed. No production models/settings/thresholds changed and no data recollected. Raw probes under `temp/policy_failure_r08c08_20261115/`.

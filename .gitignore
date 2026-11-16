@@ -61,3 +61,11 @@ id_ed25519
 *.tar.gz
 
 # assets/ USD, STL, URDF, XRDF, YAML and third-party licenses are intentional.
+
+# Recreated by tools/setup_policies.py at commits in third_party/policies.lock.json.
+/third_party/act/
+/third_party/diffusion_policy/
+
+# Disposable smoke/deferred/test artifacts; keep the directory guide.
+/temp/*
+!/temp/README.md

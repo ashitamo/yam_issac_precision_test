@@ -1,0 +1,10 @@
+{
+  "act": {
+    "url": "https://github.com/tonyzhaozh/act.git",
+    "commit": "742c753c0d4a5d87076c8f69e5628c79a8cc5488"
+  },
+  "diffusion_policy": {
+    "url": "https://github.com/real-stanford/diffusion_policy.git",
+    "commit": "5ba07ac6661db573af695b419a7947ecb704690f"
+  }
+}

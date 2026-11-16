@@ -30,8 +30,11 @@ Ubuntu／雙卡與中斷資料接手現況見 [HANDOVER](../HANDOVER.md)。
 | --- | --- |
 | `run_environment.py` | 開啟共用場景、腕部相機；可選 joint-space expert |
 | `record_expert_data.py` | 多環境 Cartesian expert RGB-D 收集、分塊 HDF5、可選保存 action 回播 |
+| `validate_absolute_tcp.py` | 正式精密小批驗收：收錄程序結束後，新程序absolute TCP回播；可唯讀驗證既有完整資料 |
+| `grid_splits.py` | 固定棋盤位置manifest與16＋16 rollout圖；拒絕覆寫既有版本 |
+| `dataset_v2.py` | ACT／DP共用PyTorch Dataset、worker／campaign索引、因果窗口與Train-only normalization；不開模擬器 |
 
-兩個入口都使用同一個 ParallelYamScene／YamPickInsertEnv，不再各寫場景。
+viewer與collector都使用同一個ParallelYamScene／YamPickInsertEnv；validator只調度collector與replay子程序，parent不開Kit。
 它們保留不同控制模式：舊 viewer 使用 joint-space，pilot 使用 Cartesian adapter；
 不把兩種模式的結果混為一談。
 
@@ -102,3 +105,15 @@ checkerboard candidate 標籤不是訓練分割。
 - `validation/`：需保留的驗證證據。
 - `archive/`：歷史與失敗紀錄，不供 runtime 載入。
 - `assets/`：必要模型。
+
+## 官方 policy 與 V2 收錄入口
+
+- `collect_dataset.py`：fresh-process batch supervisor、32點 gate、凍結來源與續收。
+- `train_policy.py`：共用 Train／Val 訓練、checkpoint、續訓、EMA 與 rollout request。
+- `policies/models.py`：官方 ACT／DP 的 YAM 介面 adapter。
+- `policies/inference.py`：checkpoint 載入、正規化與絕對 TCP 動作解碼。
+- `third_party/policies.lock.json`、`third_party/patches/`：官方固定 Git commit 及修改。
+- `tools/setup_policies.py`：重建官方來源與額外依賴。
+- `configs/act_v2.json`、`configs/dp_v2.json`：訓練配置。
+
+詳見 [訓練](TRAINING_V1.md)／[收錄](COLLECTION_V1.md)。

@@ -12,15 +12,19 @@ GRID_WIDTH_M = 0.2
 GRID_SIDE_COUNT = 17
 
 # Simulation and overview camera.
-PHYSICS_DT_S = 1.0 / 240.0
+PHYSICS_DT_S = 1.0 / 480.0
 CONTROL_PERIOD_S = 1.0 / 240.0
+CONTINUOUS_COLLISION_DETECTION = True
 # Policy Cartesian contract; raw SI units, independent of physics/servo rate.
 POLICY_PERIOD_S = 1.0 / 30.0
 CARTESIAN_MAX_TRANSLATION_M = 0.02
 CARTESIAN_MAX_ROTATION_RAD = 0.2
 CARTESIAN_IK_DAMPING = 0.005
-SCENE_MIN_POSITION_ITERATIONS = 64
-SCENE_MIN_VELOCITY_ITERATIONS = 16
+SCENE_MIN_POSITION_ITERATIONS = 192
+SCENE_MIN_VELOCITY_ITERATIONS = 4
+# Clamp actor-authored iteration counts too (the source USD requests 16).
+# Sim 4.5 TGS 64/16 showed finger jitter and peg tilt in native regressions.
+SCENE_MAX_VELOCITY_ITERATIONS = 4
 # Sim 4.5 lacks newer solver controls: a different physics baseline.
 # Repeat native contact validation before production collection.
 TGS_EXTERNAL_FORCES_EVERY_ITERATION = False
@@ -56,8 +60,10 @@ PEG_POSITION_M = (0.3, -0.08, 0.025)
 PEG_MASS_KG = 0.025
 PEG_COLOR = (0.8, 0.8, 0.8)
 PEG_MAX_DEPENETRATION_M_S = 0.05
-PEG_POSITION_ITERATIONS = 64
-PEG_VELOCITY_ITERATIONS = 16
+PEG_POSITION_ITERATIONS = 192
+PEG_VELOCITY_ITERATIONS = 4
+PEG_SLEEP_THRESHOLD = 0.0
+PEG_STABILIZATION_THRESHOLD = 0.0
 OBJECT_CONTACT_OFFSET_M = 0.00002
 # User-accepted geometry diagnostic tolerances; NOT PhysX contact/rest offsets.
 RADIAL_GEOMETRY_TOLERANCE_M = 0.00005
@@ -104,7 +110,9 @@ LIFT_REACHED_HOLD_S = 0.15
 LIFT_HOLD_S = 0.15
 STAGE_TIMEOUT_S = 20.0
 MIN_LIFTED_PEG_CENTER_Z_M = 0.075
-MAX_HOLD_SLIP_M = 0.002
+MAX_HOLD_SLIP_M = 0.002  # Warning threshold; no longer a terminal condition.
+INITIAL_POSE_PROFILE = "legacy"
+INITIAL_ARM_JOINT_POSITIONS = None
 TRACK_LOG_PERIOD_S = 2.0
 
 # Pick-and-insert continuation after the grasp validation.
@@ -113,22 +121,27 @@ PREINSERT_TIP_GAP_M = 0.003
 # Command depth and final success depth are independent.
 INSERTION_COMMAND_DEPTH_M = 0.0305
 INSERTION_SUCCESS_DEPTH_M = 0.030
-INSERTION_SPEED_M_S = 0.020
+INSERTION_SPEED_M_S = 0.005
 INSERTION_IK_PERIOD_S = 1.0 / 30.0
 INSERTION_VERIFY_HOLD_S = 0.15
 INSERTION_RELEASE_POSITION_TOLERANCE_M = 0.0005
 # Set to 0.0 to skip the extra post-opening delay during rollouts.
 RELEASE_WAIT_S = 3.0
+RELEASE_OPENING_RATE_M_S = 0.010
 RELEASE_MODE = "fixed"
 RELEASE_SETTLE_HOLD_S = 0.1
 RELEASE_BOTTOM_TOLERANCE_M = 0.0002
 RELEASE_MAX_PEG_SPEED_M_S = 0.005
+RELEASE_POSITION_WINDOW_S = 0.05
 TRACE_PERIOD_S = 0.05
-ALIGN_MAX_TILT_DEG = 0.05
-ALIGN_MAX_AXIS_ERROR_M = 0.00002
+GEOMETRY_ACCEPTANCE_POLICY = "warning_only"
+ALIGN_MAX_TILT_DEG = 0.20
+ALIGN_MAX_AXIS_ERROR_M = 0.00010
 ALIGN_CLEARANCE_FRACTION = 0.5
 ALIGN_FEEDBACK_PERIOD_S = 0.1
 ALIGN_FEEDBACK_GAIN = 0.2
+ALIGN_TRANSLATION_FEEDBACK_GAIN = 1.0
+ALIGN_MAX_TRANSLATION_CORRECTION_M = 0.0001
 
 # Opt-in reference-generation experiment. Does not alter actuator/physics limits,
 # insertion speed, depth, alignment tolerances or final contact acceptance gates.
@@ -150,6 +163,8 @@ EXPERT_FAST_OVERRIDES = dict(
 # The collector restricts low_iter_candidate to nominal 0.50 mm clearance.
 COLLECTION_SOLVER_PROFILES = {
     'baseline': {},
+    'precision128': dict(SCENE_MIN_POSITION_ITERATIONS=128, PEG_POSITION_ITERATIONS=128),
+    'precision192': dict(SCENE_MIN_POSITION_ITERATIONS=192, PEG_POSITION_ITERATIONS=192),
     'low_iter_candidate': dict(
         SCENE_MIN_POSITION_ITERATIONS=16, SCENE_MIN_VELOCITY_ITERATIONS=4,
         PEG_POSITION_ITERATIONS=16, PEG_VELOCITY_ITERATIONS=4),
