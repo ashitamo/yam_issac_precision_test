@@ -258,7 +258,8 @@ class ParallelYamScene:
 class YamPickInsertEnv:
     ACTION_SCHEMA = 'joint_position_opening_v1'
 
-    def __init__(self, scene, clearance_mm=.5, control_period_s=None, max_episode_seconds=120.):
+    def __init__(self, scene, clearance_mm=.5, control_period_s=None, max_episode_seconds=120.,
+                 *, require_release=True):
         self.scene = scene
         self.robot = scene.robot
         self.num_envs = scene.num_envs
@@ -271,6 +272,7 @@ class YamPickInsertEnv:
         if max_episode_seconds <= 0:
             raise ValueError('Episode timeout must be positive')
         self.max_episode_seconds = max_episode_seconds
+        self.require_release = require_release
         self.peg_diameter = (cfg.HOLE_DIAMETER_MM - 2 * clearance_mm) / 1000
         self.global_steps = 0
         self.episode_steps = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
@@ -399,10 +401,17 @@ class YamPickInsertEnv:
                 self.max_radial_violation[index] = max(self.max_radial_violation[index],
                     max(0., metric['radial_envelope'] - self.scene.hole_radius_m))
                 self.max_bottom_penetration[index] = max(self.max_bottom_penetration[index], max(0., table_top - metric['lowest_z']))
-            ready = self.was_lifted[index] and release_ready(opened[index], metric['tip'][2], speed[index],
-                metric['geometry_inside'], metric['depth'])
+            if self.require_release:
+                ready = release_ready(opened[index], metric['tip'][2], speed[index],
+                    metric['geometry_inside'], metric['depth'])
+                hold_seconds = cfg.RELEASE_SETTLE_HOLD_S
+            else:
+                ready = (metric['geometry_inside'] and metric['depth'] >= cfg.INSERTION_SUCCESS_DEPTH_M
+                    and speed[index] <= cfg.RELEASE_MAX_PEG_SPEED_M_S)
+                hold_seconds = cfg.INSERTION_VERIFY_HOLD_S
+            ready = self.was_lifted[index] and ready
             self.settle_seconds[index] = self.settle_seconds[index] + self.physics_dt if ready else 0.
-            if ready and self.settle_seconds[index] >= cfg.RELEASE_SETTLE_HOLD_S:
+            if ready and self.settle_seconds[index] >= hold_seconds:
                 self.terminated[index] = True
                 passed = contact_gate_pass(self.max_radial_violation[index], self.max_bottom_penetration[index])
                 self.success[index] = passed

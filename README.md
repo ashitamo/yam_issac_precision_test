@@ -1,9 +1,10 @@
 # YAM Pick-and-Insert
 
-> 此分支：`compat/isaaclab-2.1`，目標為 **Isaac Lab 2.1.0 + Isaac Sim 4.5.0 + Python 3.10**。
+> `hil-serl-reproduction` 以 `compat/isaaclab-2.1` 為基底，使用 **Isaac Lab 2.1.0 + Isaac Sim 4.5.0 + Python 3.10**。
+> 固定孔位與預夾 peg 的 HIL-SERL 設定、示範收集與訓練指令見 [HIL-SERL 復現](docs/HIL_SERL_YAM.md)。
 > 原 Isaac Sim 6 版本保留在 `main`（分支起點 `d234683`）。
 > 已在 Windows／RTX 3060 原生啟動，驗證 reset、Jacobian、Cartesian IK、RGB-D 收錄與 action 回播。
-> **完整成功驗收尚未通過**：中心點原始回合接觸幾何超界約 0.23 mm，大於 0.05 mm；Ubuntu 550 驅動仍未驗證。
+> **從桌面抓取到開爪落底的完整任務尚未通過驗收**。中心點原始回合接觸幾何超界約 0.23 mm，大於 0.05 mm。Ubuntu 550 驅動仍未驗證。
 > 下方既有收集統計與效能數字屬於 main，不代表本分支已完成原生驗證。
 
 YAM 夾取白色 peg，搬運至黑色工件並插入、開爪，最後確認 peg 落底。
