@@ -178,6 +178,45 @@ def _manifest_inputs(directory,clearance_mm):
     return inputs,excluded
 
 
+def _verified_inputs(path, clearance_mm):
+    """Explicit replay-selected files only; each retains its own producer contract."""
+    raw=json.loads(path.read_text())
+    _require(raw.get('schema')=='yam_replay_verified_explicit_sources_v1','Unknown verified manifest schema')
+    _require(raw.get('runtime_profile')=='fast_cpu16','Require verified CPU16 compatibility')
+    selected=raw['datasets'].get(f'{clearance_mm:.2f}',{})
+    expected={f'r{r:02d}_c{c:02d}' for r in range(17) for c in range(17)}
+    _require(set(selected)==expected,'Verified selection must cover exactly 289 grid positions')
+    inputs=[];proofs={};workers={};seen=set()
+    for grid_id,selection in sorted(selected.items()):
+        _require(selection['origin'] in ('verified_original','verified_replacement'),'Unverified selection')
+        episode_path=Path(selection['file']).resolve()
+        _require(episode_path not in seen,'Duplicate verified episode file')
+        seen.add(episode_path)
+        proof_path=Path(selection['validation']).resolve()
+        if proof_path not in proofs:
+            proofs[proof_path]=json.loads(proof_path.read_text())
+        proof=proofs[proof_path]
+        _require(proof.get('state')=='completed' and proof.get('device')=='cpu' and
+                 proof.get('solver_iterations')==16 and
+                 abs(float(proof['clearance_mm'])-clearance_mm)<1e-9,'Invalid replay validation runtime')
+        rows=[r for r in proof['rows'] if Path(r['source_file']).resolve()==episode_path and r['grid_id']==grid_id]
+        _require(len(rows)==1 and rows[0].get('task_success') is True and
+                 rows[0].get('source_unchanged') is True,'Selected file has no successful unchanged-source replay')
+        worker=episode_path.parent
+        while worker!=worker.parent and not (worker/'environment_config.json').is_file():
+            worker=worker.parent
+        _require((worker/'environment_config.json').is_file(),'Missing selected batch metadata')
+        if worker not in workers:
+            manifest=json.loads((worker/'manifest.json').read_text())
+            _require(manifest.get('schema')==SCHEMA,'Selected worker must be V2')
+            workers[worker]=manifest['episodes']
+        entries=[e for e in workers[worker] if (worker/e['file']).resolve()==episode_path]
+        _require(len(entries)==1 and entries[0]['grid_id']==grid_id and
+                 entries[0]['episode_success'] is True,'Verified selection and worker disagree')
+        inputs.append((worker,entries[0],episode_path))
+    return inputs,digest(raw)
+
+
 def build_index(data_dirs, *, split, clearance_mm, split_manifest=DEFAULT_MANIFEST):
     if split not in ('train','val'):
         raise ValueError('Training loader accepts train/val only; final_all is a rollout evaluation protocol')
@@ -186,31 +225,50 @@ def build_index(data_dirs, *, split, clearance_mm, split_manifest=DEFAULT_MANIFE
     manifest=load_manifest(split_manifest)
     points={p['grid_id']:p for p in manifest['points']}
     allowed=set(manifest['groups'][split])
+    full_grid_ids={f'r{r:02d}_c{c:02d}' for r in range(17) for c in range(17)}
     episodes,excluded,seen=[],[],set()
     source=contract=None
     if isinstance(data_dirs,(str,Path)):
         data_dirs=[data_dirs]
+    data_dirs=[Path(d).resolve() for d in data_dirs]
+    verified= len(data_dirs)==1 and data_dirs[0].is_file()
+    if any(d.is_file() for d in data_dirs) and not verified:
+        raise ValueError('Verified manifest must be the sole dataset input')
+    sources={};contracts=set();selection_digest=None
     batches={}
     for directory in data_dirs:
         directory=Path(directory).resolve()
-        inputs,omitted=_manifest_inputs(directory,clearance_mm)
+        if verified:
+            inputs,selection_digest=_verified_inputs(directory,clearance_mm)
+            omitted=[]
+        else:
+            inputs,omitted=_manifest_inputs(directory,clearance_mm)
         excluded.extend(omitted)
         for worker,entry,path in inputs:
             if worker not in batches:
                 batch=json.loads((worker/'environment_config.json').read_text())
                 _require(batch.get('action_schema')==ACTION_SCHEMA,'Batch metadata must be absolute TCP V2')
                 _require(abs(float(batch['clearance_mm'])-clearance_mm)<1e-9,'Mixed or incorrect clearance')
+                if verified:
+                    _require(abs(float(batch['policy_period_s'])-1/30)<1e-9,
+                             'Verified training view requires 30 Hz actions')
                 fingerprint=batch['source_sha256']
                 _require(isinstance(fingerprint,dict) and bool(fingerprint),'Missing batch source fingerprint')
-                if source is not None and source!=fingerprint:
+                if not verified and source is not None and source!=fingerprint:
                     raise ValueError('Mixed collection source versions within one dataset')
                 source=fingerprint
                 signature=_runtime_digest(batch)
-                if contract is not None and contract!=signature:
+                if not verified and contract is not None and contract!=signature:
                     raise ValueError('Mixed collection runtime/control settings within one dataset')
                 contract=signature
                 batches[worker]=(fingerprint,signature)
+                sources[digest(fingerprint)]=fingerprint;contracts.add(signature)
+            source,contract=batches[worker]
             grid_id=entry['grid_id']
+            if manifest['side_count']==9 and grid_id not in points:
+                _require(grid_id in full_grid_ids,'Unknown grid ID: '+grid_id)
+                excluded.append(dict(file=str(path),reason='outside_selected_grid'))
+                continue
             _require(grid_id in points,'Unknown grid ID: '+grid_id)
             _require(path.is_relative_to(worker),'Episode file escapes its data directory')
             _require(path not in seen,'Duplicate episode file: '+str(path))
@@ -226,10 +284,14 @@ def build_index(data_dirs, *, split, clearance_mm, split_manifest=DEFAULT_MANIFE
             _require(source==fingerprint,'Episode and batch collection sources disagree')
             _require(contract==signature,'Episode and batch runtime/control settings disagree')
             episodes.append(episode)
+    if verified:
+        source={'verified_source_versions':dict(sorted(sources.items()))}
+        contract=digest(dict(runtime_contracts=sorted(contracts),selection_manifest_sha256=selection_digest))
     episodes.sort(key=lambda e:(e.grid_id,str(e.path)))
     available={e.grid_id for e in episodes}
     audit=dict(split=split,clearance_mm=clearance_mm,split_manifest_sha256=digest(manifest),
         collection_source_sha256=source,collection_contract_sha256=contract,
+        verified_selection_sha256=selection_digest,collection_runtime_contracts=sorted(contracts),
         expected_positions=len(allowed),available_positions=len(available),
         missing_grid_ids=sorted(allowed-available),full_coverage=available==allowed,
         episodes=len(episodes),transitions=sum(e.transitions for e in episodes),excluded=excluded,
@@ -274,7 +336,8 @@ class AbsoluteTcpDataset(Dataset):
             repeat=np.repeat(array[:1] if left else array[-1:],missing,axis=0)
             return np.concatenate([repeat,array] if left else [array,repeat],axis=0)
         # No HDF5 handles survive __getitem__; safe for fork/spawn DataLoader workers.
-        with h5py.File(episode.path,'r') as f:
+        cache_path=getattr(self,'image_cache_paths',{}).get(str(episode.path))
+        with h5py.File(cache_path or episode.path,'r') as f:
             rgb=padded(f['obs/images/rgb'][lo:t+1],self.observation_horizon,True)
             state=np.concatenate([f['obs/joint_position'][lo:t+1],f['obs/gripper_opening'][lo:t+1]],axis=1)
             state=padded(state,self.observation_horizon,True)
@@ -286,7 +349,7 @@ class AbsoluteTcpDataset(Dataset):
             actions=self.normalizer.transform(actions,'action')
         obs_valid=np.arange(self.observation_horizon)>=self.observation_horizon-(t-lo+1)
         action_valid=np.arange(self.action_horizon)<hi-t
-        return dict(observations=dict(rgb=torch.from_numpy(np.moveaxis(rgb,-1,1).copy()).float()/255.,
+        return dict(observations=dict(rgb=torch.from_numpy(np.moveaxis(rgb,-1,1).copy()).float()/(1. if cache_path else 255.),
                     state=torch.from_numpy(state.astype(np.float32))),
             actions=torch.from_numpy(actions.astype(np.float32)),observation_valid=torch.from_numpy(obs_valid),
             action_valid=torch.from_numpy(action_valid),is_pad=torch.from_numpy(~action_valid),

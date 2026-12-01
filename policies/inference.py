@@ -35,6 +35,28 @@ def prepare_batch(batch,device,image_size):
     return out
 
 
+@torch.no_grad()
+def action_prediction_loss(model,batch,seed=0,max_samples=None):
+    """Inference-action normalized L1, masked and aligned; not an optimizer objective."""
+    size=len(batch['actions']) if max_samples is None else min(max_samples,len(batch['actions']))
+    observations={k:v[:size] for k,v in batch['observations'].items()}
+    device=batch['actions'].device
+    generator=torch.Generator(device=device).manual_seed(seed)
+    previous=model.training
+    try:
+        model.eval()
+        prediction=model.predict(observations,generator=generator)
+    finally:model.train(previous)
+    config=getattr(model,'config',{})
+    offset=config.get('observation_horizon',1)-1 if config.get('action_alignment')=='official_dp' else 0
+    target=batch['actions'][:size,offset:offset+prediction.shape[1]]
+    valid=batch['action_valid'][:size,offset:offset+prediction.shape[1]]
+    if target.shape!=prediction.shape or not valid.any():raise ValueError('Invalid action diagnostic alignment')
+    # Average dimensions/timesteps within each window, then average windows.
+    error=(prediction.float()-target.float()).abs()*valid.unsqueeze(-1)
+    return (error.sum((1,2))/(valid.sum(1)*prediction.shape[-1]).clamp_min(1)).mean()
+
+
 class PolicyInference:
     def __init__(self,checkpoint,device='cpu',seed=0):
         state=torch.load(checkpoint,map_location='cpu',weights_only=False)
@@ -48,6 +70,9 @@ class PolicyInference:
         if state['normalization'].get('schema')=='yam_pose10_normalization_v3':
             from dataset_pose_v3 import PoseNormalizer
             normalizer_class=PoseNormalizer
+        elif state['normalization'].get('schema')=='yam_state22_action10_normalization_v4':
+            from dataset_state_v4 import StateNormalizer
+            normalizer_class=StateNormalizer
         self.normalizer=normalizer_class(state['normalization'],self.config['training']['normalization'])
         self.generator=torch.Generator(device=self.device).manual_seed(seed)
         self.checkpoint=state

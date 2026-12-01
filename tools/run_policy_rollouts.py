@@ -21,12 +21,34 @@ def aggregate(rows,expected):
     ids=[r['grid_id'] for r in rows]
     if len(ids)!=len(set(ids)) or set(ids)!=set(expected):raise ValueError('Missing or duplicate rollout positions')
     if any(r.get('state')!='completed' for r in rows):raise ValueError('Incomplete rollout rows')
-    return {'all':summarize(rows),**{g:summarize([r for r in rows if r['group']==g]) for g in ('train','val')}}
+    result={'all':summarize(rows),**{g:summarize([r for r in rows if r['group']==g]) for g in ('train','val')}}
+    if len(expected)==9 and 'r08_c08' in expected:
+        result.update(seen=summarize([r for r in rows if r['group']=='train' and r['grid_id']!='r08_c08']),central=summarize([r for r in rows if r['grid_id']=='r08_c08']),unseen=summarize([r for r in rows if r['group']=='val']))
+    return result
 def free_memory(device):
     try:
         result=subprocess.check_output(['nvidia-smi','--id='+device.split(':')[-1],'--query-gpu=memory.free','--format=csv,noheader,nounits'],text=True)
         return int(result.strip())
     except (OSError,ValueError,subprocess.SubprocessError):return 0
+
+def terminate_worker_group(child,grace_seconds=15.):
+    """Wait for the entire owned session, not just the python.sh wrapper."""
+    def alive():
+        try:os.killpg(child.pid,0);return True
+        except ProcessLookupError:return False
+    if not alive():
+        child.wait();return False
+    if child.pid==os.getpgrp():raise RuntimeError('Refusing to terminate the runner process group')
+    try:os.killpg(child.pid,signal.SIGTERM)
+    except ProcessLookupError:
+        child.wait();return False
+    deadline=time.monotonic()+grace_seconds
+    while alive() and time.monotonic()<deadline:time.sleep(.05)
+    if alive():
+        try:os.killpg(child.pid,signal.SIGKILL)
+        except ProcessLookupError:pass
+    child.wait()
+    return True
 
 def worker(checkpoint,out,ids,args,stop):
     cmd=[str(ROOT/'tools/python_lab21.sh'),'-u',str(ROOT/'evaluate_policy.py'),'--headless','--device',args.device,
@@ -34,6 +56,11 @@ def worker(checkpoint,out,ids,args,stop):
          '--max_episode_seconds',str(args.episode_seconds),'--scope',args.scope,
          '--kit_args=--/renderer/multiGpu/enabled=false']
     cmd.extend(['--execution_horizon',str(getattr(args,'execution_horizon',8))])
+    if getattr(args,'start_mode',None):cmd.extend(['--start_mode',args.start_mode])
+    if getattr(args,'record_video',False):
+        selected=getattr(args,'video_grid_ids',None)
+        selected=ids if selected is None else [g for g in ids if g in selected]
+        if selected:cmd.extend(['--record_video','--video_grid_ids',*selected])
     if getattr(args,'runtime_profile',None):
         cmd.extend(['--runtime_profile',args.runtime_profile,'--policy_device',args.device,'--render_device',args.device])
     out.parent.mkdir(parents=True,exist_ok=True)
@@ -47,11 +74,11 @@ def worker(checkpoint,out,ids,args,stop):
             shutdown=finished is not None and time.monotonic()-finished>20
             expired=time.monotonic()-started>args.worker_timeout
             if stop.exists() or shutdown or expired:
-                os.killpg(child.pid,signal.SIGTERM);forced=True
-                try:child.wait(timeout=15)
-                except subprocess.TimeoutExpired:os.killpg(child.pid,signal.SIGKILL);child.wait()
+                terminate_worker_group(child);forced=True
                 break
             time.sleep(2)
+        # A wrapper can exit before an Isaac Sim descendant; never leave it orphaned.
+        if terminate_worker_group(child,grace_seconds=3.):forced=True
     report=read(out/'status.json');report['worker_exit']={'returncode':child.returncode,'forced_shutdown':forced}
     save(out/'status.json',report)
     if report.get('state')!='completed':raise RuntimeError('Worker incomplete: '+str(out))
@@ -63,9 +90,17 @@ def process(request,args):
     expected=split['groups']['rollout_train']+split['groups']['rollout_val']
     if r.get('schema')=='yam_rollout_request_v2':
         expected=r.get('grid_ids',[])
-        if r.get('scope')!='development_subset' or not 1<=len(expected)<=4 or len(set(expected))!=len(expected) or not set(expected)<=set(split['groups']['train']+split['groups']['val']):raise ValueError('Invalid bounded development subset')
+        if r.get('scope')!='development_subset' or not 1<=len(expected)<=17 or len(set(expected))!=len(expected) or not set(expected)<=set(split['groups']['train']+split['groups']['val']):raise ValueError('Invalid bounded development subset')
     if r.get('grid_ids')!=expected or r.get('split_manifest_sha256')!=digest(split):raise ValueError('Request is not fixed development32 split')
-    args=copy.copy(args);args.scope=r.get('scope',args.scope);args.runtime_profile=r.get('runtime_profile');args.execution_horizon=r.get('execution_horizon',8)
+    args=copy.copy(args)
+    override=read(run/'rollout_runtime_override.json')
+    if override.get('device') is not None:
+        device=override['device']
+        if not isinstance(device,str) or not device.startswith('cuda:') or not device.split(':',1)[1].isdigit():raise ValueError('Invalid rollout device override')
+        args.device=device
+    args.record_video=r.get('record_video',False);args.video_grid_ids=r.get('video_grid_ids');args.start_mode=r.get('start_mode')
+    if args.video_grid_ids is not None and (len(set(args.video_grid_ids))!=len(args.video_grid_ids) or not set(args.video_grid_ids)<=set(expected)):raise ValueError('Invalid video subset')
+    args.scope=r.get('scope',args.scope);args.runtime_profile=r.get('runtime_profile');args.execution_horizon=r.get('execution_horizon',8)
     checkpoint=Path(r['checkpoint']);fingerprint=sha(checkpoint)
     if r.get('checkpoint_sha256',fingerprint)!=fingerprint:raise ValueError('Checkpoint changed since request claim')
     out=run/'rollout_results'/request.stem;stop=run/'STOP_ROLLOUT_REQUESTED'
@@ -95,7 +130,9 @@ def process(request,args):
         save(out/'progress.json',dict(state='running',completed=len(rows),total=len(expected),rows=rows))
     summary=aggregate(rows,expected)
     result=dict(state='completed',epoch=int(request.stem.split('_')[-1]),checkpoint_sha256=fingerprint,
-                split_manifest_sha256=digest(split),scope=args.scope,rows=rows,summary=summary,finished_unix_s=time.time())
+                split_manifest_sha256=digest(split),scope=args.scope,evaluation_device=args.device,rows=rows,summary=summary,success_definition=rows[0].get('success_definition','legacy_release_settle_v1'),finished_unix_s=time.time(),
+                videos=[str(p.resolve()) for p in sorted(out.glob('batch_*/attempt_*/videos/*.mp4'))],
+                evaluation_wall_seconds=time.time()-r['started_unix_s'])
     save(out/'summary.json',result)
     # Separate event stream avoids simultaneous writes into the trainer's JSONL.
     events=run/'rollout_metrics.jsonl'
@@ -114,7 +151,7 @@ def main():
     p.add_argument('--min_free_mib',type=int,default=12000);p.add_argument('--episode_seconds',type=float,default=32)
     p.add_argument('--worker_timeout',type=float,default=3600);p.add_argument('--infra_attempts',type=int,default=2)
     p.add_argument('--scope',default='development_32');p.add_argument('--wandb',action='store_true');args=p.parse_args()
-    if not 1<=args.batch_envs<=4 or args.infra_attempts<1:p.error('Invalid batch/retry bound')
+    if not 1<=args.batch_envs<=9 or args.infra_attempts<1:p.error('Invalid batch/retry bound')
     locks=[]
     try:
         for run in args.run_dirs:

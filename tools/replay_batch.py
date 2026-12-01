@@ -42,7 +42,12 @@ def main():
   if not all(x['passed'] for x in scene.validate_workpiece_colliders()):raise RuntimeError('Collider check failed')
   low=YamPickInsertEnv(scene,request['clearance_mm'],control_period_s=meta['servo_period_s'],max_episode_seconds=max(e['duration'] for e in episodes)+1.)
   env=CartesianYamEnv(low);low.include_diagnostics=False;low.lean_step=True;env.capture_servo_trace=False
-  obs,_=env.reset(reset_mode='simulation');origin=low.global_steps;deadlines={};results={};traces=[]
+  obs,_=env.reset(reset_mode='simulation')
+  if meta.get('expert_profile') in ('grasped_center_v2','grasped_center_fast_v3','grasped_direct_v4'):
+   from expert_grasped_start import initialize_grasped
+   low.lean_step=False
+   obs,report['start_condition']=initialize_grasped(env,request['clearance_mm'],start_profile='grid_center')
+  origin=low.global_steps;deadlines={};results={};traces=[]
   for i,e in enumerate(episodes):
    initial=e['metadata']['initial_state'];e['initial_tcp_error_m']=float(np.linalg.norm(obs['ee_pose_base'][i,:3].cpu().numpy()-np.array(initial['ee_pose_base'][:3])))
    np.testing.assert_allclose(obs['joint_position'][i].cpu(),initial['joint_position'],atol=1e-6,rtol=0)

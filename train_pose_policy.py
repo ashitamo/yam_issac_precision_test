@@ -8,7 +8,7 @@ original_hashes=runner.source_hashes
 
 def sources():
     result=original_hashes()
-    for name in ('pose_repr.py','dataset_pose_v3.py','train_pose_policy.py'):
+    for name in ('pose_repr.py','dataset_pose_v3.py','train_pose_policy.py','training_image_cache.py'):
         result[name]=hashlib.sha256((ROOT/name).read_bytes()).hexdigest()
     return result
 runner.AbsoluteTcpDataset=PoseDataset

@@ -48,20 +48,22 @@ def build_manifest():
 
 
 def validate_manifest(manifest):
-    if manifest.get('schema')!=SCHEMA or manifest.get('side_count')!=17:
+    side = manifest.get('side_count')
+    if manifest.get('schema')!=SCHEMA or side not in (9,17):
         raise ValueError('Unsupported split manifest')
+    stride = 16 // (side - 1)
     points = manifest['points']
-    expected = {f'r{r:02d}_c{c:02d}' for r in range(17) for c in range(17)}
-    if len(points)!=289 or {p['grid_id'] for p in points}!=expected:
-        raise ValueError('Require all 289 unique grid points')
+    expected = {f'r{r:02d}_c{c:02d}' for r in range(0,17,stride) for c in range(0,17,stride)}
+    if len(points)!=side**2 or {p['grid_id'] for p in points}!=expected:
+        raise ValueError('Require all unique grid points for the selected size')
     groups = manifest['groups']
     for p in points:
         if p['grid_id']!=f"r{p['row']:02d}_c{p['col']:02d}":
             raise ValueError('Grid ID and row/column disagree')
-        role = 'train' if (p['row']+p['col'])%2==0 else 'val'
+        role = 'train' if (p['row']//stride+p['col']//stride)%2==0 else 'val'
         if p['split']!=role:
             raise ValueError('Checkerboard parity mismatch')
-    for role,count in (('train',145),('val',144),('rollout_train',16),('rollout_val',16),('final_all',289)):
+    for role,count in (('train',(side**2+1)//2),('val',side**2//2),('rollout_train',16),('rollout_val',16),('final_all',side**2)):
         ids = groups[role]
         if len(ids)!=count or len(set(ids))!=count or not set(ids)<=expected:
             raise ValueError('Invalid membership/count: '+role)

@@ -1,4 +1,26 @@
-# 實驗 setup｜2026-11-16 稽核版
+# 實驗設定與進度｜2026-12-01
+
+目前使用 Isaac Lab 2.1／Isaac Sim 4.5。新版示範從已夾住 peg 的姿態開始，依序搬運、對位、插入及放開。
+
+| 項目 | 目前設定 |
+|---|---|
+| 示範覆蓋 | 1.0、0.5、0.25、0.1 mm 各 289 個點 |
+| 訓練網格 | 從 17×17 取偶數列與欄形成 9×9，交錯分為 41 個訓練點和 40 個驗證點 |
+| 300 epoch 實驗 | 各公差獨立訓練 DP，batch size 8，seed 0，輸入包含真實孔位和 peg 位姿 |
+| 評估排程 | 每 15 epochs 跑完整驗證集與 81 點 rollout。每回合上限 12 秒，固定錄 5 個 seen 與 4 個 unseen 點 |
+| 0.1 mm 收集 | CPU16，插入時使用 XY 閉迴路置中，下降參考深度 31.8 mm。放開後仍檢查孔內幾何、落底及穩定性 |
+
+0.1 mm 的正式收集索引在工作區的
+`data/direct_grid300_full_margin_c0p10_20261201/dataset_c0p10/collection_manifest.json`。
+已核對 289 個不同點位的成功標記、HDF5 完整標記以及觀測與動作長度。
+其中 287 點以 10 mm/s 插入，`r12_c16` 與 `r13_c16` 以 3 mm/s 補收。
+索引記錄每筆軌跡的插入速度。舊的排程狀態保留補收前的 287 點紀錄。
+0.1 mm 的 300 epoch 訓練尚未接上此合併索引。
+
+資料、模型權重及 W&B 產物保留在工作區。較緊公差使用的錄製入口位於
+[`tools/expert_repair/`](../tools/expert_repair/)。
+
+## 歷史稽核｜2026-11-16
 
 **只供確認設定，尚未啟動重訓。**「舊模型」指目前看影片的 epoch100；「fast 配置」已存在但不是該模型的訓練設定。
 完整 checkpoint 參數／收錄 metadata 見[機讀稽核](../outputs/reports/experiment_setup_audit_20261116.json)。
@@ -33,12 +55,12 @@
 | 實際有效間隙 | STL最小孔半徑約4.992667mm；相應徑向間隙約0.9927／0.4927／0.2427／0.0927mm |
 | 初始／grid | peg中心(0.30,−0.08,0.025)m；手臂在grid中央上方；孔中心grid為(0.265,0.065)m周圍200×200mm、17×17、間距12.5mm；不加位置擾動 |
 | 頻率 | physics480Hz、IK／joint servo240Hz、RGB與policy action30Hz；一個action保持1/30秒，不代表已到位 |
-| 物理版本 | 原資料GPU192；新重收／近期rollout為`fast_cpu16`：CPU、TGS位置迭代16／速度迭代4、CCD開啟；`env_config.py`裸預設仍192 |
+| 物理版本 | 新版採`fast_cpu16`：CPU、TGS位置迭代16／速度迭代4、CCD開啟；collector baseline與policy rollout預設使用此版。原資料GPU192保留；底層裸配置／歷史回播不改寫 |
 | Arm／gripper | Arm PD400／40、重力補償、總力矩預算10Nm；gripper PD1000／17、每指1.5N、速度上限0.02m/s；摩擦靜1.0／動0.8 |
 | TCP控制 | BASE絕對目標；DLS IK damping0.005、關節命令限速0.75rad/s（fast）；不是笛卡兒阻抗控制 |
 | Reset | 全批使用官方simulation reset並恢復資產／控制器；正式資料回播以新程序隔離 |
 | 數量／split | 每公差289筆：棋盤Train145、Val144、中央Train；四公差共1156筆；各公差獨立訓練，不混成單一任務 |
-| 最新資料 | CPU16回播全通過；874筆原檔＋282筆重收。[來源索引](../outputs/replay_repair_20261116_001/coverage_manifest.json)是混合版本，舊loader目前仍拒絕直接混用 |
+| 最新資料 | CPU16回播全通過；874筆原檔＋282筆重收。[來源索引](../outputs/replay_repair_20261116_001/coverage_manifest.json)是混合版本；loader現可直接接收此JSON，逐筆驗證回播證據與批次metadata，保留各來源版本 |
 | 舊模型資料 | 只訓練0.50mm原始資料；未使用此次重收資料。每位置暫定1筆，並未證明多樣性足夠 |
 | Expert | lift約0.82s、hold約0.002s；nominal插入5mm/s、指令深30.5mm；16個修復位置用有界XY置中＋31.8mm，成功門檻不變 |
 
@@ -84,5 +106,15 @@ HDF5舊`policy_observation_keys`仍列joint；實際V3 loader已改TCP，不能�
 
 - 已授權兩模型分兩張卡；最新指示為**暫不啟動**。16:01主機快照僅桌面程序；最後稽核GPU1另有PID2893915（約5.8GB／70%，container無法辨識擁有者）。ACT→0／DP→1僅規劃，啟動前須重查。
 - obs尚未決定：遵循論文會是ACT1／DP2；若統一obs2，ACT必須標示為歷史擴充版。obs8@10Hz不是原論文設定，且不能與30Hz action直接套用同一時間索引。
-- 官方DP時間對齊、旋轉正規化修正、已驗證混合來源loader、對位片段抽樣方案，**目前都尚未實作／定案**。
+- 混合來源loader已接上驗證索引；官方DP時間對齊、旋轉正規化修正、對位片段抽樣方案仍未實作／定案。
 - 新run的horizon、chunk、batch、預算、種子、rollout GPU／排程及開爪成功條件，先確認並凍結；不沿用舊結果當新版證據。
+
+## 6. 本輪建議（尚未重訓）
+
+- 正規化：ACT保留mean/std、DP保留min/max；共同處理近乎固定的rotation6D分量，避免微小姿態變化被過度放大。旋轉identity／尺度下限尚待實作與檢查。
+- obs：建議兩模型維持一致的2幀。升至4／8幀，影像編碼工作量約2／4倍；總訓練時間尚未實測，不能直接等比例估算。
+- action chunk：建議4（30Hz下0.133秒）；預測horizon16與每次執行幾步分開設定。現有fast訓練配置仍為8，尚未套用此建議。
+
+固定物理範圍正規化候選：XYZ用任務安全工作區的固定上下界；rotation6D各分量直接用天然範圍[−1,1]；開口用機械有效範圍。TCP位置不能直接套joint角度限值，也不能把XYZ包圍盒當作可達性保證。此方案尚未套用，仍需凍結位置邊界並檢查資料覆蓋；舊模型保留原normalizer。
+
+已驗證資料讀取：`--data_dirs outputs/replay_repair_20261116_001/coverage_manifest.json`，另指定單一`--clearance_mm`。不能與其他資料目錄同時傳入，也不會自動掃入失敗／重試檔案。

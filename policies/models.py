@@ -110,10 +110,11 @@ class DiffusionPolicy(nn.Module):
         # Canonicalize padding before the upstream temporal convolution sees it.
         actions=batch['actions'].clone()
         valid=batch['action_valid']
-        last=valid.long().sum(1)-1
+        positions=torch.arange(valid.shape[1],device=valid.device)
+        last=torch.where(valid,positions,-1).max(1).values
         if (last<0).any(): raise ValueError('Empty action window')
         tail=actions[torch.arange(len(actions),device=actions.device),last]
-        actions=torch.where(valid.unsqueeze(-1),actions,tail[:,None])
+        actions=torch.where((positions[None,:]>last[:,None]).unsqueeze(-1),tail[:,None],actions)
         with seeded_rng(generator,actions.device):
             loss=self.model.compute_loss(dict(obs=batch['observations'],action=actions,valid_mask=valid))
         return dict(loss=loss,mse=loss)
@@ -122,7 +123,9 @@ class DiffusionPolicy(nn.Module):
     def predict(self,observations,generator=None,observation_valid=None):
         with seeded_rng(generator,observations['state'].device):
             # Loader starts targets at t, so use complete action_pred (offset 0).
-            return self.model.predict_action(observations)['action_pred']
+            predicted=self.model.predict_action(observations)['action_pred']
+            offset=self.config['observation_horizon']-1 if self.config.get('action_alignment')=='official_dp' else 0
+            return predicted[:,offset:]
 
 
 def build_policy(config):

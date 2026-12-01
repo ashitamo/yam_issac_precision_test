@@ -47,14 +47,18 @@ class OverviewCamera:
         return rgb[self.indices]
 
 class RolloutVideoRecorder:
-    def __init__(self,directory,grid_ids,chunk,fps=30,algorithm="DP"):
+    def __init__(self,directory,grid_ids,chunk,fps=30,algorithm="DP",record_grid_ids=None):
         import imageio.v2 as imageio
         self.directory=Path(directory);self.directory.mkdir(parents=True,exist_ok=True)
         self.algorithm=algorithm;self.chunk=chunk;self.grid_ids=list(grid_ids);self.fps=fps;self.counts=[0]*len(grid_ids);self.writers=[]
         if len(set(self.grid_ids))!=len(self.grid_ids):raise ValueError('Video grid IDs must be unique')
+        self.selected=set(grid_ids if record_grid_ids is None else record_grid_ids)
+        if not self.selected<=set(grid_ids):raise ValueError('Unknown recording grid')
         self.paths=[self.directory/f'{g}_overview_wrist.mp4' for g in grid_ids]
         if any(p.exists() for p in self.paths):raise FileExistsError('Choose fresh video filenames')
-        for path in self.paths:
+        for grid,path in zip(self.grid_ids,self.paths):
+            if grid not in self.selected:
+                self.writers.append(None);continue
             self.writers.append(imageio.get_writer(str(path),fps=fps,codec='libx264',macro_block_size=1,
                 ffmpeg_params=['-preset','veryfast','-crf','21','-threads','1'],pixelformat='yuv420p'))
     def append(self,overview,wrist,times,openings,done):
@@ -67,4 +71,4 @@ class RolloutVideoRecorder:
         for i,writer in enumerate(self.writers):
             if writer is not None:writer.close();self.writers[i]=None
     def metadata(self):
-        return [dict(grid_id=g,file=str(p.resolve()),frames=n,fps=self.fps,layout='overview_left_wrist_RGB_right',playback='simulation_time') for g,p,n in zip(self.grid_ids,self.paths,self.counts)]
+        return [dict(grid_id=g,file=str(p.resolve()),frames=n,fps=self.fps,layout='overview_left_wrist_RGB_right',playback='simulation_time') for g,p,n in zip(self.grid_ids,self.paths,self.counts) if g in self.selected]

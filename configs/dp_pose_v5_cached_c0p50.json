@@ -1,0 +1,62 @@
+{
+  "model": {
+    "algorithm": "dp",
+    "observation_horizon": 2,
+    "action_horizon": 16,
+    "backbone": "resnet18",
+    "backbone_weights": "imagenet",
+    "hidden_dim": 256,
+    "channels": [
+      128,
+      256,
+      512
+    ],
+    "diffusion_steps": 100,
+    "inference_steps": 10,
+    "clip_sample": true,
+    "state_dim": 10,
+    "action_dim": 10,
+    "state_representation": "tcp_rotation6d_opening",
+    "action_representation": "base_absolute_tcp_rotation6d_opening",
+    "action_alignment": "official_dp"
+  },
+  "training": {
+    "epochs": 50,
+    "batch_size": 64,
+    "learning_rate": 0.0001,
+    "weight_decay": 1e-06,
+    "num_workers": 2,
+    "seed": 0,
+    "normalization": "physical",
+    "gradient_clip": 1.0,
+    "ema_decay": 0.995,
+    "image_size": [
+      180,
+      320
+    ],
+    "stride": 1,
+    "log_every": 20,
+    "rollout_enabled": true,
+    "rollout_device": "cuda:1",
+    "rollout_wandb": true,
+    "precision": "tf32",
+    "rollout_grid_ids": [
+      "r04_c04",
+      "r04_c12",
+      "r12_c04",
+      "r12_c12",
+      "r08_c08",
+      "r04_c05",
+      "r04_c13",
+      "r12_c05",
+      "r12_c13"
+    ],
+    "rollout_runtime_profile": "fast_cpu16",
+    "rollout_execution_horizon": 4,
+    "evaluation_every_epochs": 15,
+    "fixed_validation_samples": 512,
+    "rollout_batch_envs": 9,
+    "rollout_record_video": true,
+    "image_cache_dir": "/workspace/yam_issac_precision_test/data/training_cache/c0p50_rgb320x180_v1"
+  }
+}

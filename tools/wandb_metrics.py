@@ -23,13 +23,23 @@ def has_credentials():
     except (OSError,netrc.NetrcParseError):return False
 
 def event_metrics(row):
+    """Public curves only; raw JSONL retains diagnostics and recovery counters."""
     kind=row.get('kind','event');result={'global_step':int(row['global_step'])}
-    if 'epoch' in row:result['epoch']=row['epoch']
-    if 'unix_s' in row:result['source_unix_s']=row['unix_s']
-    for key,value in row.items():
-        if key not in ('kind','global_step','unix_s') and isinstance(value,(int,float,bool)):
-            result[f'{kind}/{key}']=value
+    if kind=='epoch_train':
+        if 'wall_seconds' in row:result['train/epoch_seconds']=row['wall_seconds']
+        return result
+    if kind in ('val_subset','val_full','val_full_partial','val'):
+        # Fixed monitoring subset is named val; full validation stays separate.
+        group='val' if kind=='val_subset' else ('val_full' if kind=='val_full' else kind)
+        for key in ('loss','action_loss','l1','kl'):
+            if key in row:result[f'{group}/{key}']=row[key]
+        if 'wall_seconds' in row:result[f'{group}/seconds']=row['wall_seconds']
+        return result
+    if kind=='train':
+        for key in ('loss','action_loss','l1','kl','learning_rate','gradient_norm','epoch'):
+            if key in row:result[f'train/{key}']=row[key]
     return result
+
 
 def export(directory,args):
     directory=directory.resolve();metrics=directory/'metrics.jsonl'
@@ -48,17 +58,19 @@ def export(directory,args):
     try:
         config=read(directory/'config.json');status=read(directory/'status.json');audit=read(directory/'data_audit.json')
         train=audit.get('train',{});clearance=train.get('clearance_mm')
-        bridge={'state':'starting','mode':mode,'source_dir':str(directory),'wandb_id':run_id,'project':args.project,'pid':os.getpid(),'started_unix_s':time.time()}
+        project=args.project or config.get('training',{}).get('wandb_project','yam-pick-insert')
+        bridge={'state':'starting','mode':mode,'source_dir':str(directory),'wandb_id':run_id,'project':project,'pid':os.getpid(),'started_unix_s':time.time()}
         save(manifest,bridge)
-        run=wandb.init(project=args.project,entity=args.entity,id=run_id,resume='allow' if mode=='online' else None,
+        run=wandb.init(project=project,entity=args.entity,id=run_id,resume='allow' if mode=='online' else None,
             dir=str(ROOT/'outputs/wandb'),mode=mode,reinit=True,
-            name=f"{directory.name}-c{clearance}-{directory.parent.name}",group=directory.parent.name,
-            job_type='training-curves',tags=[directory.name,'pose-v3',f'clearance-{clearance}'],
+            name=config.get("training",{}).get("wandb_run_name",f"{directory.name}-c{clearance}-{directory.parent.name}"),group=config.get("training",{}).get("wandb_group",directory.parent.name),
+            job_type='training-curves',tags=[directory.name,config.get('model',{}).get('state_representation','unknown-state'),f'clearance-{clearance}'],
             config={'model':config.get('model',{}),'training':config.get('training',{}),'source_run':relative,
                 'clearance_mm':clearance,'train_positions':train.get('available_positions'),
                 'val_positions':audit.get('val',{}).get('available_positions'),'run_kind':status.get('run_kind'),
+                'action_loss_definition':'inference-action normalized L1; train first8 windows of each logged batch, val all selected windows; masks padding and skips DP past action',
                 'logging':'external JSONL observer; no images, raw datasets or weights uploaded'})
-        run.define_metric('global_step');run.define_metric('*',step_metric='global_step')
+        run.define_metric('global_step',hidden=True);run.define_metric('*',step_metric='global_step')
         # W&B internal _step counts events; global_step is the x-axis. Validation
         # and epoch summaries share optimizer steps and must not be discarded.
         cursor=previous.get('lines',0) if mode=='online' and previous.get('mode')=='online' and previous.get('state')=='synced' else 0
@@ -70,7 +82,14 @@ def export(directory,args):
                 if line and line.endswith('\n'):
                     lines+=1
                     if lines>cursor:
-                        row=json.loads(line);last_step=int(row['global_step']);run.log(event_metrics(row))
+                        row=json.loads(line);last_step=int(row['global_step'])
+                        values=event_metrics(row)
+                        if row.get('kind')=='epoch_train' and 'samples' in row:
+                            run.summary['train_samples_per_epoch']=row['samples']
+                        if row.get('kind','').startswith('val') and 'samples' in row:
+                            run.summary['validation_samples']=row['samples']
+                            run.summary['validation_scope']='fixed_subset' if row['kind']=='val_subset' else row['kind']
+                        if len(values)>1:run.log(values)
                 else:
                     if line:stream.seek(position)
                     state=read(directory/'status.json')
@@ -103,7 +122,7 @@ def export(directory,args):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--run_dirs',nargs='+',type=Path)
-    p.add_argument('--project',default='yam-pick-insert');p.add_argument('--entity')
+    p.add_argument('--project',default=None);p.add_argument('--entity')
     p.add_argument('--mode',choices=['auto','online','offline'],default='auto')
     p.add_argument('--watch',action='store_true');p.add_argument('--interval',type=float,default=3)
     args=p.parse_args()

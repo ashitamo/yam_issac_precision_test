@@ -1,0 +1,8 @@
+import sys
+from pathlib import Path
+root=Path(__file__).resolve().parents[2]
+sys.path.insert(0,str(root))
+import env_config as cfg
+cfg.INSERTION_CENTERING_ENABLED=True
+import record_expert_data
+record_expert_data.main()

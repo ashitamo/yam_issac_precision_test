@@ -19,7 +19,7 @@ from grid_splits import DEFAULT_MANIFEST,digest,load_manifest
 from validation_schedule import ValidationBudget,fixed_subset_indices
 from training_precision import configure_precision,autocast_training
 from policies import build_policy
-from policies.inference import prepare_batch
+from policies.inference import prepare_batch,action_prediction_loss
 
 ROOT=Path(__file__).resolve().parent
 
@@ -46,6 +46,7 @@ def data_signature(train,val):
     def describe(dataset):
         return dict(source=dataset.audit['collection_source_sha256'],runtime=dataset.audit['collection_contract_sha256'],
             split=dataset.audit['split_manifest_sha256'],clearance_mm=dataset.audit['clearance_mm'],
+            image_cache_manifest_sha256=getattr(dataset,'image_cache_manifest_sha256',None),
             files=[dict(path=str(e.path),grid_id=e.grid_id,transitions=e.transitions,
                         bytes=e.path.stat().st_size,mtime_ns=e.path.stat().st_mtime_ns) for e in dataset.episodes])
     return digest(dict(train=describe(train),val=describe(val)))
@@ -57,6 +58,13 @@ def collection_metadata(path):
         if directory==directory.parent:raise FileNotFoundError('No worker environment_config.json for '+str(path))
         directory=directory.parent
     return json.loads((directory/'environment_config.json').read_text())
+
+
+def learning_rate_factor(step,total_steps,warmup_steps=0):
+    if total_steps<1 or not 0<=warmup_steps<total_steps:raise ValueError('Invalid LR schedule steps')
+    if step<warmup_steps:return (step+1)/warmup_steps
+    progress=min(1.,max(0.,(step-warmup_steps)/(total_steps-warmup_steps)))
+    return .5*(1+math.cos(math.pi*progress))
 
 
 def training_epochs(total,divisions):
@@ -93,6 +101,8 @@ def validate(model,loader,device,image_size,seed,max_batches=None,max_seconds=No
             prepared=prepare_batch(batch,device,image_size)
             with autocast_training(getattr(model,'training_precision','fp32'),device):
                 values=model.loss(prepared,generator=generator)
+            if getattr(model,'action_loss_monitor',False):
+                values['action_loss']=action_prediction_loss(model,prepared,seed+100000+batches)
             size=len(batch['actions']);samples+=size;batches+=1
             for key,value in values.items():
                 if not torch.isfinite(value):raise RuntimeError('Non-finite validation metric: '+key)
@@ -112,7 +122,7 @@ def train(args):
         model_config.update(hidden_dim=64,action_horizon=8)
         if model_config['algorithm']=='act':model_config.update(heads=4,layers=1,dropout=0.)
         else:model_config.update(channels=[32,64,128],diffusion_steps=20,inference_steps=4)
-        options.update(epochs=2,batch_size=2,num_workers=0,image_size=[64,96],log_every=1)
+        options.update(epochs=2,batch_size=2,num_workers=0,image_size=[64,96],log_every=1,warmup_steps=0)
     model_config['image_size']=options['image_size']
     if args.epochs is not None:options['epochs']=args.epochs
     if args.batch_size is not None:options['batch_size']=args.batch_size
@@ -155,6 +165,8 @@ def train(args):
     common=dict(clearance_mm=args.clearance_mm,split_manifest=args.split_manifest,
         observation_horizon=model_config['observation_horizon'],action_horizon=model_config['action_horizon'],
         stride=options['stride'],require_full_coverage=not args.allow_partial)
+    if 'action_alignment' in model_config:common['action_alignment']=model_config['action_alignment']
+    if options.get('image_cache_dir'):common['image_cache_dir']=options['image_cache_dir']
     train_data=AbsoluteTcpDataset(args.data_dirs,split='train',normalizer=normalizer,**common)
     val_data=AbsoluteTcpDataset(args.data_dirs,split='val',normalizer=normalizer,**common)
     signature=data_signature(train_data,val_data)
@@ -172,6 +184,7 @@ def train(args):
     if not (output/'normalization.json').exists():normalizer.save(output/'normalization.json')
     effective_config=dict(model_config,backbone_weights='none') if args.resume or initialization is not None else model_config
     model=build_policy(effective_config).to(device)
+    model.action_loss_monitor=options.get('action_loss_monitor',True)
     model.training_precision=precision
     if initialization is not None:
         model.load_state_dict(initialization['ema'] if initialization.get('ema') is not None else initialization['model'])
@@ -179,7 +192,7 @@ def train(args):
     optimizer=torch.optim.AdamW(model.parameters(),lr=options['learning_rate'],weight_decay=options['weight_decay'])
     steps_per_epoch=math.ceil(len(train_data)/options['batch_size'])
     total_steps=options['epochs']*steps_per_epoch
-    scheduler=torch.optim.lr_scheduler.LambdaLR(optimizer,lambda step:.5*(1+math.cos(math.pi*min(step,total_steps)/total_steps)))
+    scheduler=torch.optim.lr_scheduler.LambdaLR(optimizer,lambda step:learning_rate_factor(step,total_steps,options.get('warmup_steps',0)))
     ema=copy.deepcopy(model).eval().requires_grad_(False) if options['ema_decay']>0 else None
     global_step=0;epoch_start=0;batch_start=0;best=float('inf')
     if state is not None:
@@ -224,14 +237,16 @@ def train(args):
         checkpoint['epoch_accumulator']=dict(sums=totals,samples=samples) if next_batch else dict(sums={},samples=0)
         checkpoint_save(path,checkpoint)
     save_epochs=training_epochs(options['epochs'],20)
-    rollout_epochs=set(range(10,options['epochs']+1,10))
+    evaluation_every=options.get('evaluation_every_epochs',10)
+    rollout_epochs=set(range(evaluation_every,options['epochs']+1,evaluation_every))
+    if options.get('fixed_validation_samples'):rollout_epochs.add(options['epochs'])
     val_generator=torch.Generator().manual_seed(seed+99999)
     val_loader=DataLoader(val_data,batch_size=options['batch_size'],shuffle=False,num_workers=options['num_workers'],
                           generator=val_generator,pin_memory=device.type=='cuda')
     max_val=2 if args.smoke else args.val_batches
     subset_loader=None
-    if budget is not None:
-        indices=fixed_subset_indices(val_data.ends,budget.subset_samples,seed+99999)
+    if budget is not None or options.get('fixed_validation_samples'):
+        indices=fixed_subset_indices(val_data.ends,budget.subset_samples if budget is not None else options['fixed_validation_samples'],seed+99999)
         plan=dict(schema='yam_fixed_validation_subset_v1',indices=indices,seed=seed+99999,
             data_signature=signature,split_manifest_sha256=val_data.audit['split_manifest_sha256'],
             grid_ids=[val_data.episodes[bisect_right(val_data.ends,i)].grid_id for i in indices])
@@ -271,11 +286,26 @@ def train(args):
                 for key,value in values.items():totals[key]=totals.get(key,0.)+float(value.detach())*size
                 cursor=(epoch+1,0) if batch_index+1==len(loader) else (epoch,batch_index+1)
                 if global_step%options['log_every']==0 or global_step==1:
-                    event('train',dict(epoch=epoch+1,**{k:float(v.detach()) for k,v in values.items()},
+                    logged_values={k:float(v.detach()) for k,v in values.items()}
+                    if model.action_loss_monitor:
+                        logged_values['action_loss']=float(action_prediction_loss(model,prepared,seed+global_step,max_samples=8))
+                    event('train',dict(epoch=epoch+1,**logged_values,
                         learning_rate=optimizer.param_groups[0]['lr'],gradient_norm=float(norm)))
                     report.update(global_step=global_step,epoch_in_progress=epoch+1)
                     atomic_json(output/'status.json',report)
-            if budget is None:
+            if device.type=='cuda':torch.cuda.synchronize(device)
+            epoch_training_seconds=time.perf_counter()-training_start
+            if budget is None and options.get('fixed_validation_samples'):
+                validation=dict(metrics={},samples=0,batches=0,complete=False,kind='skip')
+                if not stopped and epoch+1 in rollout_epochs:
+                    val_start=time.perf_counter()
+                    validation=validate(ema if ema is not None else model,subset_loader,device,options['image_size'],seed)
+                    event('val_subset',dict(epoch=epoch+1,**validation['metrics'],samples=validation['samples'],complete=False,subset_complete=validation['complete'],wall_seconds=time.perf_counter()-val_start))
+                    if validation['metrics']['loss']<best:
+                        best=validation['metrics']['loss'];save(*cursor,path=output/'checkpoints/best_subset.pt')
+            elif budget is None and options.get('full_validation_every_epochs') and epoch+1 not in rollout_epochs:
+                validation=dict(metrics={},samples=0,batches=0,complete=False,kind='skip')
+            elif budget is None:
                 validation=validate(ema if ema is not None else model,val_loader,device,options['image_size'],seed,max_val)
                 event('val',dict(epoch=epoch+1,**validation['metrics'],samples=validation['samples'],complete=validation['complete'],epoch_complete=not stopped))
                 if (not stopped or run_kind=='smoke') and validation['metrics']['loss']<best:
@@ -307,7 +337,7 @@ def train(args):
                 else:event('val_skipped',dict(epoch=epoch+1,reason=reason))
                 report.update(validation_budget=budget.summary(),best_subset_loss=budget.best_subset_loss if math.isfinite(budget.best_subset_loss) else None)
                 event('validation_budget',dict(epoch=epoch+1,**budget.summary()))
-            if samples:event('epoch_train',dict(epoch=epoch+1,**{k:v/samples for k,v in totals.items()},samples=samples,epoch_complete=not stopped))
+            if samples:event('epoch_train',dict(epoch=epoch+1,wall_seconds=epoch_training_seconds,**{k:v/samples for k,v in totals.items()},samples=samples,epoch_complete=not stopped))
             save(*cursor)
             if not stopped:
                 report['epochs_completed']=epoch+1
@@ -317,20 +347,20 @@ def train(args):
                     requests=output/'rollout_requests';requests.mkdir(exist_ok=True)
                     split=load_manifest(args.split_manifest)
                     selected=options.get('rollout_grid_ids')
-                    if selected is not None and (not 1<=len(selected)<=4 or len(set(selected))!=len(selected) or not set(selected)<=set(split['groups']['train']+split['groups']['val'])):
-                        raise ValueError('Diagnostic rollout requires1–4 unique known grid positions')
+                    if selected is not None and (not 1<=len(selected)<=17 or len(set(selected))!=len(selected) or not set(selected)<=set(split['groups']['train']+split['groups']['val'])):
+                        raise ValueError('Diagnostic rollout requires1–17 unique known grid positions')
                     request=dict(schema='yam_rollout_request_v2' if selected is not None else 'yam_rollout_request_v1',
                         state='pending_runner',checkpoint=str((output/f'checkpoints/epoch_{epoch+1:03d}.pt').resolve()),
                         split_manifest_sha256=digest(split),grid_ids=selected if selected is not None else split['groups']['rollout_train']+split['groups']['rollout_val'],
                         train_positions=len(set(selected)&set(split['groups']['train'])) if selected is not None else 16,
                         val_positions=len(set(selected)&set(split['groups']['val'])) if selected is not None else 16,reset_strategy='fresh_process')
-                    if selected is not None:request.update(scope='development_subset',runtime_profile=options.get('rollout_runtime_profile'),execution_horizon=options.get('rollout_execution_horizon',8))
+                    if selected is not None:request.update(scope='development_subset',runtime_profile=options.get('rollout_runtime_profile'),execution_horizon=options.get('rollout_execution_horizon',8),record_video=options.get('rollout_record_video',False),video_grid_ids=options.get('rollout_video_grid_ids'),start_mode=options.get('rollout_start_mode'))
                     atomic_json(requests/f'epoch_{epoch+1:03d}.json',request)
                     if options.get('rollout_enabled',False):
                         import subprocess
                         lock=output/'rollout_runner.lock'
                         if not lock.exists():
-                            command=[str(ROOT/'tools/python_lab21.sh'),'-u',str(ROOT/'tools/run_policy_rollouts.py'),'--run_dirs',str(output),'--watch','--device',options.get('rollout_device','cuda:0')]
+                            command=[str(ROOT/'tools/python_lab21.sh'),'-u',str(ROOT/'tools/run_policy_rollouts.py'),'--run_dirs',str(output),'--watch','--device',options.get('rollout_device','cuda:0'),'--batch_envs',str(options.get('rollout_batch_envs',4)),'--min_free_mib','6000']
                             if options.get('rollout_wandb',False):command.append('--wandb')
                             with (output/'rollout_runner.log').open('a') as log:
                                 subprocess.Popen(command,cwd=ROOT,stdout=log,stderr=subprocess.STDOUT,stdin=subprocess.DEVNULL,start_new_session=True)
@@ -341,6 +371,8 @@ def train(args):
         if budget is not None:
             report['final_full_validation_completed']=budget.last_full_epoch==options['epochs']
             report['final_validation_pending']=not stopped and budget.last_full_epoch!=options['epochs']
+        if options.get('fixed_validation_samples'):
+            report['final_full_validation_completed']=False;report['final_validation_pending']=True
         report.update(state='completed_smoke' if stopped and stop_reason=='max_steps' else ('stopped' if stopped else 'completed'),
                       global_step=global_step,stop_reason=stop_reason,checkpoint=str(latest))
         atomic_json(output/'status.json',report)

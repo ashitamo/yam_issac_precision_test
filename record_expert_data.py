@@ -83,7 +83,7 @@ def main():
     parser.add_argument('--solver_profile', choices=['baseline', 'precision128', 'precision192', 'low_iter_candidate'], default='baseline')
     parser.add_argument('--runtime_profile',choices=['reference_gpu192','fast_cpu16','fast_cpu32'])
     parser.add_argument('--render_device',default=None)
-    parser.add_argument('--expert_profile',choices=['nominal','centered_insert_v1'],default='nominal')
+    parser.add_argument('--expert_profile',choices=['nominal','centered_insert_v1','grasped_continuous_v1','grasped_center_v2','grasped_center_fast_v3','grasped_direct_v4'],default='nominal')
     parser.add_argument('--replay', action='store_true', help='Extra saved-action replay for validation; not required for every collection.')
     parser.add_argument('--reset_mode', choices=['state', 'simulation'], default='simulation')
     parser.add_argument('--reference_reads', action='store_true', help='Use legacy per-row pose/CPU reads for paired performance comparison.')
@@ -107,12 +107,29 @@ def main():
         parser.error('The low-iteration candidate is restricted to 0.50 mm; use baseline for other clearances')
     for key, value in cfg.COLLECTION_SOLVER_PROFILES[args.solver_profile].items():
         setattr(cfg, key, value)
+    if args.runtime_profile is None and args.solver_profile == 'baseline':
+        args.runtime_profile='fast_cpu16'
     if args.runtime_profile:
+        requested_device=args.device
         from simulation_runtime import resolve_runtime
         args.device,iterations=resolve_runtime(args.runtime_profile,args.device)
+        if args.device=='cpu' and args.render_device is None:
+            args.render_device=requested_device if str(requested_device).startswith('cuda:') else 'cuda:0'
         cfg.SCENE_MIN_POSITION_ITERATIONS=iterations;cfg.PEG_POSITION_ITERATIONS=iterations
     if args.expert_profile=='centered_insert_v1':
         cfg.INSERTION_CENTERING_ENABLED=True;cfg.INSERTION_COMMAND_DEPTH_M=.0318
+    if args.expert_profile in ('grasped_continuous_v1','grasped_center_v2','grasped_center_fast_v3','grasped_direct_v4'):
+        cfg.REACHED_HOLD_S=.05
+        cfg.INSERTION_VERIFY_HOLD_S=.10
+    if args.expert_profile in ('grasped_center_v2','grasped_center_fast_v3','grasped_direct_v4'):
+        from expert_grasped_start import configure_center_camera
+        configure_center_camera()
+    if args.expert_profile in ('grasped_center_fast_v3','grasped_direct_v4'):
+        cfg.GRASP_OPENING_M=.030
+        cfg.RELEASE_OPENING_RATE_M_S=.030
+        cfg.INSERTION_SPEED_M_S=.010
+    if args.expert_profile=='grasped_direct_v4':
+        cfg.GRASPED_DIRECT_APPROACH=True
     if not any(abs(cfg.PHYSICS_DT_S - 1/hz) < 1e-12 for hz in (240, 480)):
         parser.error('Collector supports 240 or 480 Hz physics only')
     cfg.INITIAL_POSE_PROFILE = args.initial_pose
@@ -151,6 +168,8 @@ def main():
         from env_yam import create_simulation, runtime_version
         from env_yam import ParallelYamScene, YamPickInsertEnv, CartesianYamEnv
         from env_expert import ParallelExpert
+        if args.expert_profile in ('grasped_continuous_v1','grasped_center_v2','grasped_center_fast_v3','grasped_direct_v4'):
+            from expert_grasped_start import GraspedParallelExpert as ParallelExpert,initialize_grasped
         from env_dataset import WristCameraBatch, EpisodeRecorder
         sim = create_simulation(args.device)
         sim.set_camera_view(cfg.OVERVIEW_EYE_M, cfg.OVERVIEW_TARGET_M)
@@ -195,7 +214,7 @@ def main():
             frames = capture(force=True)
         if any(not frame['rgb'].any() for frame in frames):
             raise RuntimeError('Black camera after warmup')
-        sources = ['env_config.py', 'robot_yam.py', 'env_yam.py', 'env_expert.py',
+        sources = (['expert_grasped_start.py'] if args.expert_profile in ('grasped_continuous_v1','grasped_center_v2','grasped_center_fast_v3','grasped_direct_v4') else []) + ['env_config.py', 'robot_yam.py', 'env_yam.py', 'env_expert.py',
             'env_task.py', 'env_dataset.py', 'env_workspace_grid.py', 'env_profiling.py', 'record_expert_data.py']
         hashes = {name: hashlib.sha256((cfg.PROJECT_ROOT / name).read_bytes()).hexdigest() for name in sources}
         metadata = dict(split='unassigned', seed=0, action_schema=env.ACTION_SCHEMA, reset_mode=args.reset_mode,
@@ -223,6 +242,10 @@ def main():
                 obs, _ = env.reset(reset_mode=args.reset_mode)
                 cameras.reset()
                 frames = capture(force=True)
+            if args.expert_profile in ('grasped_continuous_v1','grasped_center_v2','grasped_center_fast_v3','grasped_direct_v4'):
+                obs,initialization=initialize_grasped(env,args.clearance_mm,start_profile='grid_center' if args.expert_profile in ('grasped_center_v2','grasped_center_fast_v3','grasped_direct_v4') else 'recorded_lift')
+                metadata['start_condition']=initialization
+                cameras.reset();frames=capture(force=True)
             expert = ParallelExpert(scene, args.data_dir / 'expert_diagnostics' / f'batch_{batch:03d}',
                 args.clearance_mm, observation=obs)
             expert.batch_cpu_snapshots = not args.reference_reads

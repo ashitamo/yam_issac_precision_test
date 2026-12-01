@@ -309,6 +309,12 @@ class YamPickInsertEnv:
         self.success = self.terminated.clone()
         self.was_lifted = np.zeros(self.num_envs, dtype=bool)
         self.settle_seconds = np.zeros(self.num_envs)
+        self.policy_relaxed_seconds = np.zeros(self.num_envs)
+        self.policy_strict_seconds = np.zeros(self.num_envs)
+        self.policy_relaxed_success = np.zeros(self.num_envs,dtype=bool)
+        self.policy_strict_success = np.zeros(self.num_envs,dtype=bool)
+        self.policy_relaxed_success_time = np.full(self.num_envs,np.nan)
+        self.policy_strict_success_time = np.full(self.num_envs,np.nan)
         self.peg_position_history = [[] for _ in range(self.num_envs)]
         self.max_radial_violation = np.zeros(self.num_envs)
         self.max_bottom_penetration = np.zeros(self.num_envs)
@@ -347,6 +353,9 @@ class YamPickInsertEnv:
         for index in ids.cpu().tolist():
             self.was_lifted[index] = False
             self.settle_seconds[index] = 0.
+            self.policy_relaxed_seconds[index] = self.policy_strict_seconds[index] = 0.
+            self.policy_relaxed_success[index] = self.policy_strict_success[index] = False
+            self.policy_relaxed_success_time[index] = self.policy_strict_success_time[index] = np.nan
             self.peg_position_history[index].clear()
             self.max_radial_violation[index] = 0.
             self.max_bottom_penetration[index] = 0.
@@ -452,12 +461,48 @@ class YamPickInsertEnv:
                 self.max_radial_violation[index] = max(self.max_radial_violation[index],
                     max(0., metric['radial_envelope'] - self.scene.hole_radius_m))
                 self.max_bottom_penetration[index] = max(self.max_bottom_penetration[index], max(0., table_top - metric['lowest_z']))
+            if getattr(self,'policy_radial_tolerance_m',None) is not None:
+                # Independent policy-only monitors; expert/collection use the branch below.
+                table_top=cfg.TABLE_POSITION_M[2]+cfg.TABLE_SIZE_M[2]/2
+                at_bottom=abs(metric['tip'][2]-table_top)<=cfg.RELEASE_BOTTOM_TOLERANCE_M
+                strict_ready=bool(metric['geometry_inside'] and at_bottom)
+                relaxed_inside=bool(metric['axis'][2]>.1 and metric['depth']>0 and
+                    metric['radial_envelope']<=self.scene.hole_radius_m+self.policy_radial_tolerance_m and
+                    metric['tip'][2]>=top[2]-cfg.WORKPIECE_HEIGHT_M-cfg.OBJECT_CONTACT_OFFSET_M and
+                    pose[index,2]+.5*cfg.PEG_LENGTH_M*metric['axis'][2]>=top[2])
+                relaxed_ready=bool(relaxed_inside and at_bottom)
+                self.policy_relaxed_seconds[index]=self.policy_relaxed_seconds[index]+self.physics_dt if relaxed_ready else 0.
+                self.policy_strict_seconds[index]=self.policy_strict_seconds[index]+self.physics_dt if strict_ready else 0.
+                self.settle_seconds[index]=self.policy_relaxed_seconds[index]
+                seconds=self.episode_steps[index].item()*self.physics_dt
+                if not self.policy_relaxed_success[index] and self.policy_relaxed_seconds[index]+1e-12>=self.policy_success_hold_s:
+                    self.policy_relaxed_success[index]=True;self.policy_relaxed_success_time[index]=seconds
+                if not self.policy_strict_success[index] and self.policy_strict_seconds[index]+1e-12>=self.policy_success_hold_s:
+                    self.policy_strict_success[index]=True;self.policy_strict_success_time[index]=seconds
+                # Continue after relaxed success so strict success is not censored early.
+                if self.policy_strict_success[index] or seconds>=self.max_episode_seconds:
+                    self.success[index]=bool(self.policy_relaxed_success[index])
+                    self.terminated[index]=bool(self.policy_relaxed_success[index])
+                    self.truncated[index]=not bool(self.policy_relaxed_success[index])
+                    if self.policy_strict_success[index]:
+                        passed=contact_gate_pass(self.max_radial_violation[index],self.max_bottom_penetration[index])
+                        self.reasons[index]='success' if passed else 'success_with_geometry_warning'
+                    elif self.policy_relaxed_success[index]:self.reasons[index]='success_with_radial_tolerance'
+                    else:self.reasons[index]='timeout'
+                continue
             settling_rate = position_settling_rate(self.peg_position_history[index],
                 self.global_steps * self.physics_dt, pose[index, :3], cfg.RELEASE_POSITION_WINDOW_S)
             ready = self.was_lifted[index] and release_ready(opened[index], metric['tip'][2], settling_rate,
                 metric['geometry_inside'], metric['depth'])
+            hold_seconds = cfg.RELEASE_SETTLE_HOLD_S
+            if getattr(self, 'policy_success_hold_s', None) is not None:
+                # Learned-policy scoring only; expert/collection keep release_ready above.
+                table_top = cfg.TABLE_POSITION_M[2] + cfg.TABLE_SIZE_M[2] / 2
+                ready = bool(metric['geometry_inside'] and
+                    abs(metric['tip'][2] - table_top) <= cfg.RELEASE_BOTTOM_TOLERANCE_M)
+                hold_seconds = self.policy_success_hold_s
             self.settle_seconds[index] = self.settle_seconds[index] + self.physics_dt if ready else 0.
-            if ready and self.settle_seconds[index] >= cfg.RELEASE_SETTLE_HOLD_S:
+            if ready and self.settle_seconds[index] + 1e-12 >= hold_seconds:
                 self.terminated[index] = True
                 passed = contact_gate_pass(self.max_radial_violation[index], self.max_bottom_penetration[index])
                 self.success[index] = True
