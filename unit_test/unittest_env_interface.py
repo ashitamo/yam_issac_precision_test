@@ -1,5 +1,6 @@
 """CPU contract tests for the shared environment; loaded with unittest discovery."""
 import ast
+from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -16,7 +17,7 @@ from env_yam import wxyz_to_xyzw, gravity_compensation
 def load_environment_class():
     tree = ast.parse((cfg.PROJECT_ROOT / 'env_yam.py').read_text(encoding='utf-8'))
     node = next(item for item in tree.body if isinstance(item, ast.ClassDef) and item.name == 'YamPickInsertEnv')
-    namespace = dict(np=np, torch=torch, Rotation=Rotation, cfg=cfg,
+    namespace = dict(np=np, torch=torch, Rotation=Rotation, cfg=cfg, deque=deque,
         tensor=lambda value: value.torch if hasattr(value, 'torch') else value,
         wxyz_to_xyzw=wxyz_to_xyzw, gravity_compensation=gravity_compensation,
         peg_geometry=peg_geometry, release_ready=release_ready,
@@ -161,6 +162,42 @@ class EnvironmentInterfaceTests(unittest.TestCase):
         _, reward, _, _, _ = env.step(action)
         self.assertEqual(reward.tolist(), [0., 0.])
 
+    def test_early_release_cannot_score_after_settling_inside_hole(self):
+        env, scene = self.make_env()
+        env.reset()
+        env.release_eligible[0] = False
+        action = torch.zeros(2, 7)
+        action[:, 6] = cfg.GRASP_OPENING_M
+        scene.peg.data.root_pos_w[0] = torch.tensor([.265, .065, .1])
+        env.step(action)
+        scene.peg.data.root_pos_w[0, 2] = .025
+        for _ in range(12):
+            _, reward, _, _, info = env.step(action)
+            self.assertFalse(bool(info['success'][0]))
+            self.assertEqual(float(reward[0]), 0.)
+
+    def test_lean_held_insertion_captures_first_terminal_frame_with_velocity_noise(self):
+        env, scene = self.make_env(period=.04)
+        env.lean_step = True
+        env.require_release = False
+        env.held_speed_window_steps = 3
+        terminal = []
+        env.terminal_observer = terminal.append
+        env.reset()
+        action = torch.zeros(2, 7)
+        scene.peg.data.root_pos_w[0] = torch.tensor([.265, .065, .1])
+        env.step(action)
+        scene.peg.data.root_pos_w[0, 2] = .025
+        scene.peg.data.root_lin_vel_w[0, 2] = .02
+        for _ in range(8):
+            _, reward, terminated, _, info = env.step(action)
+            if terminated[0]:
+                break
+        self.assertEqual(reward.tolist(), [1., 0.])
+        self.assertEqual(len(terminal), 1)
+        self.assertIn('ee_pose_base', terminal[0])
+        self.assertIs(terminal[0], info['final_observation'][0])
+
     def test_controller_failure_latches_only_requested_row(self):
         env, scene = self.make_env()
         env.reset()
@@ -191,6 +228,47 @@ class EnvironmentInterfaceTests(unittest.TestCase):
         self.assertEqual(info['reason'][0], 'contact_violation')
         self.assertFalse(bool(info['success'][0]))
         self.assertEqual(float(reward.sum()), 0.)
+
+    def test_landing_only_accepts_recovered_contact_and_keeps_peak(self):
+        env, scene = self.make_env(period=.04)
+        env.enforce_contact_history = False
+        env.reset()
+        action = torch.zeros(2, 7)
+        action[:, 6] = cfg.GRASP_OPENING_M
+        scene.peg.data.root_pos_w[0] = torch.tensor([.265, .065, .1])
+        env.step(action)
+        scene.peg.data.root_pos_w[0] = torch.tensor([.266, .065, .025])
+        env.step(action)
+        scene.peg.data.root_pos_w[0, 0] = .265
+        for _ in range(4):
+            _, reward, terminated, _, info = env.step(action)
+            if terminated[0]:
+                break
+        self.assertTrue(info['success'][0])
+        self.assertEqual(float(reward[0]), 1.)
+        self.assertGreater(info['max_radial_violation_m'][0], cfg.RADIAL_GEOMETRY_TOLERANCE_M)
+
+    def test_fixed_grip_accepts_recovered_radial_error_but_checks_bottom(self):
+        for bottom_violation in (False, True):
+            env, scene = self.make_env(period=.04)
+            env.require_release = False
+            env.success_depth_m = .025
+            env.enforce_radial_history = False
+            env.reset()
+            action = torch.zeros(2, 7)
+            scene.peg.data.root_pos_w[0] = torch.tensor([.265, .065, .1])
+            env.step(action)
+            scene.peg.data.root_pos_w[0] = torch.tensor([.266, .065, .023 if bottom_violation else .025])
+            env.step(action)
+            scene.peg.data.root_pos_w[0] = torch.tensor([.265, .065, .025])
+            for _ in range(12):
+                _, reward, terminated, _, info = env.step(action)
+                if terminated[0]:
+                    break
+            self.assertTrue(terminated[0])
+            self.assertGreater(info['max_radial_violation_m'][0], cfg.RADIAL_GEOMETRY_TOLERANCE_M)
+            self.assertEqual(bool(info['success'][0]), not bottom_violation)
+            self.assertEqual(float(reward[0]), float(not bottom_violation))
 
 
 if __name__ == '__main__':

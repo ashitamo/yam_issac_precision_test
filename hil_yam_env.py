@@ -1,7 +1,9 @@
 """Gymnasium bridge for HIL-SERL's fixed-gripper pixel SAC experiment."""
 
 from pathlib import Path
+import json
 import sys
+import time
 
 import gymnasium as gym
 import numpy as np
@@ -9,23 +11,150 @@ import numpy as np
 import env_config as cfg
 
 
-ACTION_SCALE = np.repeat(
-    np.asarray([cfg.CARTESIAN_MAX_TRANSLATION_M, cfg.CARTESIAN_MAX_ROTATION_RAD], np.float32), 3)
+DEFAULT_TRANSLATION_MM_S = 37.5
+DEFAULT_ROTATION_RAD_S = .6
+
+
+def speed_limits(translation=None, rotation=None):
+    return (DEFAULT_TRANSLATION_MM_S if translation is None else translation,
+            DEFAULT_ROTATION_RAD_S if rotation is None else rotation)
+
+
+def action_units(translation=None, rotation=None):
+    linear, angular = speed_limits(translation, rotation)
+    return f'tcp_speed_v2/{float(linear)!r}/{float(angular)!r}'
+
+
+ACTION_UNITS = action_units()
+
+
+def map_arm(values, translation=None, rotation=None, *, inverse=False):
+    """Map cube coordinates to a speed ball, preserving direction; invert physical commands."""
+    vectors = np.asarray(values, dtype=np.float64).reshape(2, 3)
+    linear, angular = speed_limits(translation, rotation)
+    limits = np.array([linear / 1000., angular])[:, None] * cfg.POLICY_PERIOD_S
+    length = np.linalg.norm(vectors, axis=1, keepdims=True)
+    peak = np.max(np.abs(vectors), axis=1, keepdims=True)
+    numerator, denominator = (length, peak) if inverse else (peak, length)
+    ratio = np.divide(numerator, denominator, out=np.zeros_like(length), where=denominator > 0)
+    return (vectors * ratio * (1 / limits if inverse else limits)).ravel().astype(np.float32)
+
+
+def ram_transition(row, translation=None, rotation=None):
+    """Convert demonstrations from their recorded TCP commands without altering motion."""
+    info = row.get('infos', {})
+    units = action_units(translation, rotation)
+    source = row.get('action_units', info.get('action_units'))
+    if source == units:
+        return row
+    action = np.array(row['actions'], dtype=np.float32, copy=True)
+    if 'cartesian_action' in info:
+        delta = info['cartesian_action'][:6]
+    elif source == 'ram_tcp_delta_v1':
+        delta = action[:6] * np.repeat([.01, .06], 3)
+    else:
+        raise ValueError('Replay action units differ and physical TCP commands are missing.')
+    arm = map_arm(delta, translation, rotation, inverse=True)
+    if not np.isfinite(arm).all() or np.max(np.abs(arm)) > 1.000001:
+        raise ValueError('Recorded TCP command exceeds configured speed; conversion would change motion.')
+    action[:6] = np.clip(arm, -1., 1.)
+    info = dict(info, action_units=units)
+    for key in ('executed_action', 'intervene_action'):
+        if key in info:
+            info[key] = action[:len(info[key])].copy()
+    return dict(row, actions=action, infos=info, action_units=units)
+
 GRID_ID = 'r08_c08'
 CLEARANCE_MM = 0.50
 IMAGE_SIZE = 128
+PREGRASP_PATH = Path(__file__).with_name('assets') / 'hil_pregrasp_r08_c08.json'
+RESET_JITTER_RADIUS_M = .002
+
+
+def offset_pregrasp(joints, nominal_q, nominal_peg, tcp_offset, xy, z=0.):
+    from scipy.optimize import least_squares
+    from scipy.spatial.transform import Rotation
+    from env_expert import arm_forward_kinematics
+
+    base, orientation = arm_forward_kinematics(joints, nominal_q, tcp_offset)
+    target = base + np.r_[xy, z]
+
+    def residual(q):
+        position, rotation = arm_forward_kinematics(joints, q, tcp_offset)
+        return np.r_[position - target, .1 * (orientation.inv() * rotation).as_rotvec()]
+
+    lower, upper = ([float(j.find('limit').get(side)) for j in joints] for side in ('lower', 'upper'))
+    solved = least_squares(residual, nominal_q, bounds=(lower, upper), max_nfev=40)
+    if not solved.success or np.linalg.norm(solved.fun) > 1e-5:
+        raise RuntimeError('Cannot solve randomized pregrasp TCP pose')
+    position, rotation = arm_forward_kinematics(joints, solved.x, tcp_offset)
+    transform = rotation * orientation.inv()
+    peg = np.r_[position + transform.apply(nominal_peg[:3] - base),
+                (transform * Rotation.from_quat(nominal_peg[3:])).as_quat()]
+    return solved.x, peg
+
+
+def couple_fingers(root):
+    from pxr import PhysxSchema, Usd, UsdPhysics
+    from env_yam import get_current_stage
+
+    fingers = {prim.GetName(): prim for prim in Usd.PrimRange(get_current_stage().GetPrimAtPath(root))
+               if prim.IsA(UsdPhysics.PrismaticJoint) and prim.GetName() in ('joint7', 'joint8')}
+    if len(fingers) != 2:
+        raise RuntimeError('Cannot resolve both YAM finger joints')
+    mimic = PhysxSchema.PhysxMimicJointAPI.Apply(fingers['joint8'], 'rotX')
+    mimic.CreateReferenceJointRel().SetTargets([fingers['joint7'].GetPath()])
+    # PhysX enforces follower + gearing * leader + offset = 0.
+    mimic.CreateGearingAttr().Set(-1.)
+    mimic.CreateOffsetAttr().Set(0.)
+
+
+WRIST_RESOLUTIONS = {'legacy': (256, 144), 'hd': (640, 360), '720p': (1280, 720)}
+
+
+def project_insertion_target(target, pregrasp):
+    from scipy.spatial.transform import Rotation
+
+    bounded = target.copy()
+    bounded[:, :3] = pregrasp[:, :3] + np.clip(
+        target[:, :3] - pregrasp[:, :3], [-.025, -.025, -.110], [.025, .025, .015])
+    reference = Rotation.from_quat(pregrasp[:, 3:])
+    offset = (Rotation.from_quat(target[:, 3:]) * reference.inv()).as_rotvec()
+    bounded[:, 3:] = (Rotation.from_rotvec(np.clip(offset, -.12, .12)) * reference).as_quat()
+    return bounded
 
 
 class YamInsertion(gym.Env):
-    def __init__(self, *, device='cuda:0', headless=False, intervention=False, fake=False,
-                 diagnostics=Path('outputs/hil_yam')):
-        self.action_space = gym.spaces.Box(-1., 1., shape=(6,), dtype=np.float32)
+    def __init__(self, *, device='cpu', headless=False, intervention=False, manual=False, fake=False,
+                 solver_profile='fast', impedance=False, reset_jitter=False, learned_gripper=False,
+                 hd_wrist=False, wrist_resolution=None, limit_workspace=False, max_translation_mm_s=None, wrist_crop=1.,
+                 max_rotation_rad_s=None, firm_grip=None, near_start=False, diagnostics=Path('hil_serl_data/analysis/hil_yam')):
+        self.action_space = gym.spaces.Box(-1., 1., shape=(7 if learned_gripper else 6,), dtype=np.float32)
         self.observation_space = gym.spaces.Dict({
             'state': gym.spaces.Box(-np.inf, np.inf, shape=(1, 20), dtype=np.float32),
             'wrist': gym.spaces.Box(0, 255, shape=(1, IMAGE_SIZE, IMAGE_SIZE, 3), dtype=np.uint8),
         })
         self.launcher = None
         self.intervention = None
+        self.manual = manual
+        self.human_speed = 1.
+        for limit in (max_translation_mm_s, max_rotation_rad_s):
+            if limit is not None and (not np.isfinite(limit) or limit <= 0):
+                raise ValueError('TCP speed limits must be finite and positive')
+        self.max_translation_mm_s = max_translation_mm_s
+        self.max_rotation_rad_s = max_rotation_rad_s
+        self.control_wall_period = cfg.POLICY_PERIOD_S
+        self.learned_gripper = learned_gripper
+        self.firm_grip = not (manual or learned_gripper) if firm_grip is None else firm_grip
+        self.wrist_resolution = WRIST_RESOLUTIONS[wrist_resolution or ('hd' if hd_wrist else 'legacy')]
+        if not 0. < wrist_crop <= 1.:
+            raise ValueError('Wrist crop must be in (0, 1]')
+        self.wrist_crop = wrist_crop
+        self.limit_workspace = limit_workspace
+        self.solver_profile = solver_profile
+        self.impedance = impedance
+        self.reset_jitter = reset_jitter
+        self.near_start = near_start
         if fake:
             return
         if intervention and headless:
@@ -47,6 +176,7 @@ class YamInsertion(gym.Env):
     def _build(self, device, diagnostics):
         import isaaclab.sim as sim_utils
         import torch
+        from scipy.spatial.transform import Rotation
         from env_dataset import WristCameraBatch
         from env_workspace_grid import get_grid_point
         from env_yam import CartesianYamEnv, ParallelYamScene, YamPickInsertEnv, create_simulation
@@ -59,76 +189,182 @@ class YamInsertion(gym.Env):
         # The held peg settles shallower than the open-gripper reference.
         # This target stays above the 32 mm hole bottom.
         cfg.INSERTION_COMMAND_DEPTH_M = 0.0313
+        if self.solver_profile == 'fast':
+            for name, value in cfg.COLLECTION_SOLVER_PROFILES['low_iter_candidate'].items():
+                setattr(cfg, name, value)
+        elif self.solver_profile != 'reference':
+            raise ValueError(f'Unknown solver profile: {self.solver_profile}')
         self.sim = create_simulation(device)
-        self.sim.set_camera_view(cfg.OVERVIEW_EYE_M, cfg.OVERVIEW_TARGET_M)
+        hole = np.asarray(get_grid_point(GRID_ID)['hole_position_m'])
+        target = hole + np.array([0., 0., .065])
+        self.sim.set_camera_view(target + np.array([.20, .22, .10]), target)
         light = sim_utils.DomeLightCfg(intensity=cfg.LIGHT_INTENSITY)
         light.func('/World/Light', light)
-        self.scene = ParallelYamScene(self.sim, 1, CLEARANCE_MM, [get_grid_point(GRID_ID)['hole_position_m']])
-        self.camera = WristCameraBatch([path + '/YAM/Geometry/world/base' for path in self.scene.scene.env_prim_paths])
+        hole_mouth = hole + np.array([0., 0., cfg.WORKPIECE_HEIGHT_M])
+        fill_offset = np.array([.11, .14, .13])
+        # A disk emits along its local -Z axis. Light the hole from the
+        # side so the gripper does not sit directly in the beam.
+        aim, _ = Rotation.align_vectors(-fill_offset / np.linalg.norm(fill_offset), [0., 0., -1.])
+        x, y, z, w = aim.as_quat()
+        fill = sim_utils.DiskLightCfg(intensity=1800., radius=.035)
+        fill.func('/World/HoleFillLight', fill, translation=tuple(hole_mouth + fill_offset),
+                  orientation=(w, x, y, z))
+        self.scene = ParallelYamScene(self.sim, 1, CLEARANCE_MM, [hole], highlight_hole=True,
+                                      firm_grip=self.firm_grip)
+        couple_fingers(self.scene.scene.env_prim_paths[0] + '/YAM')
+        self.camera = WristCameraBatch([path + '/YAM/Geometry/world/base' for path in self.scene.scene.env_prim_paths],
+                                       resolution=self.wrist_resolution, rgb_only=True)
         self.sim.reset()
+        seed = json.loads(PREGRASP_PATH.read_text(encoding='utf-8'))
+        self.nominal_joints = np.asarray(seed['joints'])
+        self.nominal_peg = np.asarray(seed['peg_pose'])
+        self.closed_opening = seed['opening']
+        if self.reset_jitter or self.near_start:
+            import xml.etree.ElementTree as ET
+            robot_cfg = self.scene.robot.config
+            urdf = ET.parse(robot_cfg.cumotion_dir / robot_cfg.urdf_filename).getroot()
+            self.reset_arm_joints = [urdf.find(f"joint[@name='joint{i}']") for i in range(1, 7)]
         if not all(check['passed'] for check in self.scene.validate_workpiece_colliders()):
             raise RuntimeError('Workpiece collider verification failed')
-        self.low = YamPickInsertEnv(self.scene, CLEARANCE_MM, control_period_s=1/240,
-                                    max_episode_seconds=20., require_release=False)
-        self.cartesian = CartesianYamEnv(self.low)
+        servo_hz = 60 if self.solver_profile == 'fast' and not self.impedance else 240
+        self.low = YamPickInsertEnv(self.scene, CLEARANCE_MM, control_period_s=1/servo_hz,
+                                    max_episode_seconds=cfg.HIL_EPISODE_TIMEOUT_S,
+                                    require_release=self.manual or self.learned_gripper,
+                                    success_depth_m=(cfg.HIL_SUCCESS_DEPTH_M if self.manual or self.learned_gripper
+                                                     else cfg.HIL_FIXED_SUCCESS_DEPTH_M))
+        self.low.lean_step = self.solver_profile == 'fast'
+        self.low.hil_held_insertion = not self.low.require_release
+        self.low.enforce_contact_history = False
+        self.low.enforce_radial_history = False
+        if self.solver_profile == 'fast':
+            # Estimate held-peg speed over one policy interval to suppress solver jitter.
+            self.low.held_speed_window_steps = round(cfg.POLICY_PERIOD_S / self.low.physics_dt)
+        self.cartesian = CartesianYamEnv(self.low, impedance=self.impedance)
         self.warm_camera = True
+
+    def _settle_pregrasp(self, joints, pose, *, reset_physics):
+        import torch
+        from env_yam import tensor, xyzw_to_wxyz
+
+        if reset_physics:
+            self.sim.reset()
+            self.cartesian = type(self.cartesian)(self.low, impedance=self.impedance)
+            self.warm_camera = True
+
+        joint_defaults = tensor(self.scene.robot.articulation.data.default_joint_pos)
+        joint_defaults[0] = joint_defaults.new_tensor(joints)
+        peg_defaults = tensor(self.scene.peg.data.default_root_state)
+        peg_defaults[0, :3] = peg_defaults.new_tensor(pose[:3])
+        peg_defaults[0, 3:7] = xyzw_to_wxyz(peg_defaults.new_tensor(pose[3:]))
+        self.raw, _ = self.cartesian.reset()
+        self.opening = self.closed_opening
+        self.expert = None
+        command = torch.zeros((1, 7), device=self.low.device)
+        command[0, 6] = self.opening
+        peg_start = self.raw['privileged']['peg_pose_base'][0, :3]
+        for _ in range(4):
+            self.raw, _, _, _, _ = self.cartesian.step(command)
+        peg_now = self.raw['privileged']['peg_pose_base'][0, :3]
+        return float((peg_now - peg_start).norm()) <= cfg.MAX_HOLD_SLIP_M
 
     def reset(self, *, seed=None, options=None):
         super().reset(seed=seed)
-        from env_expert import ParallelExpert
 
-        self.raw, _ = self.cartesian.reset()
-        self.expert = ParallelExpert(self.scene, self.diagnostics / f'episode_{int(self.raw["episode_id"][0]):06d}',
-                                    CLEARANCE_MM, observation=self.raw)
-        worker = self.expert.experts[0]
-        # Reset performs the physical pickup and transfer. The policy starts above the hole.
-        for _ in range(3600):
-            command = self.expert.get_cartesian_actions(self.cartesian.period, observation=self.raw)
-            self.raw, _, terminated, truncated, _ = self.cartesian.step(
-                command, physics_observer=lambda dt, obs: self.expert.observe(dt, observation=obs))
-            if worker.finished or bool(terminated[0] or truncated[0]):
-                raise RuntimeError(f'Pregrasp reset failed at {worker.stages[worker.stage_index][0]}')
-            if worker.stages[worker.stage_index][0] == 'align':
-                self.opening = float(command[0, 6])
-                break
-        else:
-            raise RuntimeError('Pregrasp reset timed out')
+        self.reset_xy_offset = np.zeros(2)
+        self.pregrasp_reset_retries = 0
+        joints = self.nominal_joints.copy()
+        pose = self.nominal_peg
+        robot = self.scene.robot
+        z_offset = (options or {}).get('pregrasp_z_offset_m', -.0495 if self.near_start else 0.)
+        if self.reset_jitter:
+            angle = self.np_random.uniform(0., 2. * np.pi)
+            radius = RESET_JITTER_RADIUS_M * np.sqrt(self.np_random.random())
+            self.reset_xy_offset = radius * np.array([np.cos(angle), np.sin(angle)])
+            if options and 'reset_xy_offset_m' in options:
+                xy = np.asarray(options['reset_xy_offset_m'], dtype=float)
+                if xy.shape != (2,) or not np.isfinite(xy).all() or np.linalg.norm(xy) > RESET_JITTER_RADIUS_M + 1e-8:
+                    raise ValueError('Recorded reset offset must be inside the jitter disk')
+                self.reset_xy_offset = xy.copy()
+        if self.reset_jitter or z_offset:
+            ids = robot.arm_joint_indices
+            joints[ids], pose = offset_pregrasp(self.reset_arm_joints, self.nominal_joints[ids],
+                                                self.nominal_peg, robot.config.ee_position_in_gripper_m,
+                                                self.reset_xy_offset, z_offset)
+
+        settled = self._settle_pregrasp(joints, pose, reset_physics=bool(options and options.get('reset_physics')))
+        if not settled:
+            print('[HIL] Pregrasp slipped; retrying the same start after clearing PhysX.', flush=True)
+            self.pregrasp_reset_retries += 1
+            settled = self._settle_pregrasp(joints, pose, reset_physics=True)
+        if not settled and self.reset_jitter and not z_offset and not (options and 'reset_xy_offset_m' in options):
+            print('[HIL] Retrying pregrasp from the nominal position.', flush=True)
+            self.pregrasp_reset_retries += 1
+            self.reset_xy_offset.fill(0.)
+            settled = self._settle_pregrasp(self.nominal_joints, self.nominal_peg, reset_physics=True)
+        if not settled:
+            raise RuntimeError('Peg could not hold its pregrasp pose after PhysX reset retries')
         self.low.episode_steps.zero_()
         self.raw = self.cartesian.boundary_observation = self.low.get_observations()
+        if self.low.require_release:
+            self.low.release_eligible[0] = False
+        self.grasp_offset = self._peg_in_tcp()
         self.done = False
-        self.source_steps = dict(keyboard=0, xbox=0)
+        self.source_steps = dict(keyboard=0, xbox=0, ps2=0)
         if self.intervention:
             self.intervention.reset()
         if self.warm_camera:
             for _ in range(8):
                 self.camera.capture(self.sim, float(self.raw['physics_timestamp_s'][0]), force=True)
             self.warm_camera = False
+        if self.limit_workspace:
+            self.workspace_reference = self.raw['ee_pose_base'].cpu().numpy().copy()
+            self.workspace_reference[:, 2] -= z_offset
         observation = self._observation(self.low._observation_row(self.raw, 0))
         if not observation['wrist'].any():
             raise RuntimeError('Wrist camera returned a black image after reset')
-        return observation, dict(clearance_mm=CLEARANCE_MM, grid_id=GRID_ID)
+        start_height_mm = float(self.insertion_geometry()['tip_offset_m'][2] * 1000)
+        if self.near_start:
+            print(f'[HIL] Reset peg tip: {start_height_mm:.2f} mm above hole', flush=True)
+        return observation, dict(clearance_mm=CLEARANCE_MM, grid_id=GRID_ID, solver_profile=self.solver_profile,
+                                 start_height_mm=start_height_mm,
+                                 reset_xy_offset_m=self.reset_xy_offset.tolist(),
+                                 pregrasp_reset_retries=self.pregrasp_reset_retries,
+                                 physics_device=str(self.low.device))
 
     def _observation(self, obs):
         from PIL import Image
 
         frame = self.camera.capture(self.sim, float(obs['physics_timestamp_s']))[0]['rgb']
-        # Centre crop to square before resizing for the pixel encoder.
         height, width = frame.shape[:2]
-        margin = (width - height) // 2
-        rgb = np.asarray(Image.fromarray(frame[:, margin:margin + height]).resize(
+        size = max(1, round(min(height, width) * self.wrist_crop))
+        top, left = (height - size) // 2, (width - size) // 2
+        crop = frame[top:top + size, left:left + size]
+        self.wrist_display_rgb = crop if self.wrist_crop < 1. else frame
+        rgb = np.asarray(Image.fromarray(crop).resize(
             (IMAGE_SIZE, IMAGE_SIZE), Image.Resampling.BILINEAR))
         state = np.concatenate([obs[key].cpu().numpy() for key in
                                 ('joint_position', 'joint_velocity', 'ee_pose_base', 'gripper_opening')])
         return dict(state=state[None], wrist=rgb[None].copy())
 
     def expert_action(self):
+        if self.expert is None:
+            from env_expert import ParallelExpert
+
+            episode = int(self.raw['episode_id'][0])
+            self.expert = ParallelExpert(self.scene, self.diagnostics / f'episode_{episode:06d}',
+                                         CLEARANCE_MM, observation=self.raw, pregrasp_opening=self.opening)
         command = self.expert.get_cartesian_actions(self.cartesian.period, observation=self.raw)
-        action = command[0, :6].cpu().numpy() / ACTION_SCALE
-        for segment in (action[:3], action[3:]):
-            peak = float(np.max(np.abs(segment)))
-            if peak:
-                segment *= float(np.linalg.norm(segment)) / peak
-        return np.clip(action, -1., 1.)
+        if self.impedance:
+            from env_yam import bound_expert_reference, compose_target, encode_reference
+
+            measured = self.raw['ee_pose_base'].cpu().numpy()
+            issued = compose_target(measured, command.cpu().numpy())
+            anchor = self.cartesian.impedance_target.cpu().numpy()
+            relative = encode_reference(anchor, issued, command[:, 6].cpu().numpy())
+            command = command.new_tensor(bound_expert_reference(relative)[0])
+        action = map_arm(command[0, :6].cpu().numpy(), self.max_translation_mm_s,
+                         self.max_rotation_rad_s, inverse=True).reshape(2, 3)
+        return (action / np.maximum(1., np.abs(action).max(axis=1, keepdims=True))).ravel()
 
     def step(self, action):
         return self._step(action)
@@ -148,49 +384,123 @@ class YamInsertion(gym.Env):
         if self.done:
             raise RuntimeError('reset() required after the episode ends')
         action = np.asarray(action, dtype=np.float32)
-        if action.shape != (6,) or not np.isfinite(action).all():
-            raise ValueError('Expected six finite action coordinates')
+        if action.shape != self.action_space.shape or not np.isfinite(action).all():
+            raise ValueError(f'Expected finite action coordinates of shape {self.action_space.shape}')
+        jaw = int(np.rint(np.clip(action[6], -1., 1.))) if self.learned_gripper else 0
+        action = action[:6]
         source = 'scripted' if scripted else 'policy'
         if self.intervention and not scripted:
-            device, override = self.intervention.read(self.cartesian.period)
+            device, override = self.intervention.read(self.control_wall_period,
+                                                      manual=self.manual or self.learned_gripper)
             if device is not None:
-                source, action = device, override
+                if self.source_steps[device] == 0:
+                    print(f'[HIL] {device} input received', flush=True)
+                source, action = device, override.copy()
+                action[2] *= self.human_speed
                 self.source_steps[source] += 1
-        action = np.clip(action, -1., 1.)
-        delta = action.copy()
-        for segment in (delta[:3], delta[3:]):
-            magnitude = float(np.linalg.norm(segment))
-            if magnitude:
-                segment *= float(np.max(np.abs(segment))) / magnitude
-        cartesian_action = np.r_[delta * ACTION_SCALE, self.opening].astype(np.float32)
+                if self.learned_gripper or self.manual:
+                    requested = self.intervention.jaw
+                    jaw = 0 if requested is None else (1 if requested else -1)
+        if self.low.require_release and jaw:
+            if jaw < 0:
+                self.low.release_eligible[0] = False
+            elif self.opening == self.closed_opening:
+                geometry = self.insertion_geometry()
+                held = np.linalg.norm(self._peg_in_tcp() - self.grasp_offset) <= cfg.MAX_HOLD_SLIP_M
+                self.low.release_eligible[0] = (held and geometry['geometry_inside']
+                                                and geometry['depth'] >= cfg.HIL_SUCCESS_DEPTH_M)
+        if jaw:
+            self.opening = cfg.GRASP_OPENING_M if jaw > 0 else self.closed_opening
+        action, cartesian_action = self._cartesian_command(action, source)
         command = torch.as_tensor(cartesian_action[None],
                                   device=self.low.device, dtype=torch.float32)
         terminal = None
 
-        def observe(dt, obs):
+        def capture_terminal(obs):
             nonlocal terminal
-            if self.low.terminal_observations and terminal is None:
-                terminal = self._observation(self.low.terminal_observations[0])
-            if scripted:
-                self.expert.observe(dt, observation=obs)
+            terminal = self._observation(obs)
 
-        self.raw, reward, terminated, truncated, low_info = self.cartesian.step(command, physics_observer=observe)
+        def observe_expert(dt, obs):
+            self.expert.observe(dt, observation=obs)
+
+        def project_target(target):
+            return project_insertion_target(target, self.workspace_reference)
+
+        self.low.terminal_observer = capture_terminal
+        try:
+            self.raw, reward, terminated, truncated, low_info = self.cartesian.step(
+                command, physics_observer=observe_expert if scripted else None,
+                project_target=project_target if self.limit_workspace else None)
+        finally:
+            self.low.terminal_observer = None
         terminated, truncated = bool(terminated[0]), bool(truncated[0])
         self.done = terminated or truncated
         observation = terminal if self.done else self._observation(self.low._observation_row(self.raw, 0))
-        info = dict(success=bool(low_info['success'][0]), reason=low_info['reason'][0],
+        fingers = self.raw['diagnostics']['joint_pos'][0, self.scene.robot.gripper_joint_indices]
+        info = dict(action_units=action_units(self.max_translation_mm_s, self.max_rotation_rad_s), success=bool(low_info['success'][0]), reason=low_info['reason'][0],
                     action_source=source, executed_action=action.copy(), cartesian_action=cartesian_action,
                     intervened=source in self.source_steps, clearance_mm=CLEARANCE_MM, grid_id=GRID_ID,
+                    solver_profile=self.solver_profile, firm_grip=self.firm_grip,
+                    arm_control='tcp_impedance' if self.impedance else 'position_ik',
+                    reset_xy_offset_m=self.reset_xy_offset.tolist(),
+                    workspace_limited=self.limit_workspace,
+                    pregrasp_reset_retries=self.pregrasp_reset_retries,
+                    wrist_render_size=list(self.wrist_resolution),
+                    contact_history_enforced=self.low.enforce_contact_history,
+                    radial_history_enforced=self.low.enforce_radial_history,
+                    finger_sync_error_m=float((fingers[0] - fingers[1]).abs()),
+                    physics_device=str(self.low.device),
+                    peg_speed_m_s=float(self.raw['privileged']['peg_linear_velocity'][0].norm()),
                     max_radial_violation_m=float(low_info['max_radial_violation_m'][0]),
                     max_bottom_penetration_m=float(low_info['max_bottom_penetration_m'][0]))
+        if self.learned_gripper:
+            info['executed_action'] = np.append(action, np.float32(jaw))
+            info['grasp_penalty'] = 0.
+        if self.low.require_release:
+            info['release_eligible'] = bool(self.low.release_eligible[0])
+        else:
+            geometry = self.insertion_geometry()
+            from env_task import held_hil_inside
+            top_z = self.scene.workpiece_positions[0][2] + cfg.WORKPIECE_HEIGHT_M
+            info['success_depth_mm'] = 1000. * self.low.success_depth_m
+            info['tip_depth_mm'] = 1000. * geometry['depth']
+            info['held_inside'] = held_hil_inside(geometry, self.scene.hole_radius_m, top_z)
+            info['inserted_depth_mm'] = info['tip_depth_mm'] if info['held_inside'] else 0.
+            info['peg_slip_mm'] = float(1000. * np.linalg.norm(self._peg_in_tcp() - self.grasp_offset))
         # Upstream uses this key for the replay action and to route samples to its demo buffer.
-        if info['intervened']:
-            info['intervene_action'] = action.copy()
+        idle_since = self.intervention.idle_since if self.intervention else None
+        if info['intervened'] and (self.done or idle_since is None or time.monotonic() - idle_since <= .5):
+            info['intervene_action'] = info['executed_action'].copy()
         if self.done:
             info['device_intervention_steps'] = dict(self.source_steps)
         return observation, float(reward[0]), terminated, truncated, info
 
+    def _cartesian_command(self, action, source):
+        normalized = np.clip(action, -1., 1.).astype(np.float32)
+        delta = map_arm(normalized, self.max_translation_mm_s, self.max_rotation_rad_s)
+        return normalized, np.r_[delta, self.opening].astype(np.float32)
+
+    def _peg_in_tcp(self):
+        from scipy.spatial.transform import Rotation
+
+        tcp = self.raw['ee_pose_base'][0].cpu().numpy()
+        peg = self.raw['privileged']['peg_pose_base'][0, :3].cpu().numpy()
+        return Rotation.from_quat(tcp[3:]).inv().apply(peg - tcp[:3])
+
+    def insertion_geometry(self):
+        from scipy.spatial.transform import Rotation
+        from env_task import peg_geometry
+
+        pose = self.raw['privileged']['peg_pose_base'][0].cpu().numpy()
+        top = self.scene.workpiece_positions[0] + np.array([0., 0., cfg.WORKPIECE_HEIGHT_M])
+        geometry = peg_geometry(pose[:3], Rotation.from_quat(pose[3:]).apply([0., 0., 1.]),
+                                top, self.scene.hole_radius_m, self.low.peg_diameter)
+        geometry['tip_offset_m'] = geometry['tip'] - top
+        return geometry
+
     def close(self):
+        if self.intervention is not None:
+            self.intervention.close()
         if self.launcher is not None:
             from env_yam import close_simulation
             sim = getattr(self, 'sim', None)

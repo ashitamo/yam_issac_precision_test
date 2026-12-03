@@ -14,7 +14,7 @@ import h5py
 
 
 class WristCamera:
-    def __init__(self, articulation_path):
+    def __init__(self, articulation_path, *, resolution=None, rgb_only=False):
         from pxr import Gf, UsdGeom
         import isaaclab.sim as sim_utils
         from isaaclab.sensors import Camera, CameraCfg
@@ -25,6 +25,8 @@ class WristCamera:
         self.num_cameras = len(paths)
         self.camera_paths = [path + '/link1/link2/link3/link4/link5/gripper/D405/Camera' for path in paths]
         self.output_indices = None
+        self.width, self.height = resolution or (cfg.CAMERA_WIDTH, cfg.CAMERA_HEIGHT)
+        self.rgb_only = rgb_only
         source = trimesh.load_mesh(cfg.CAMERA_MESH_PATH, process=False)
         for articulation_path in paths:
             gripper = articulation_path + '/link1/link2/link3/link4/link5/gripper'
@@ -48,8 +50,8 @@ class WristCamera:
         self.camera = Camera(CameraCfg(prim_path=camera_path,
             # The collector owns the 30 Hz schedule. A terminal substep may be
             # earlier than the next period; it must still get a fresh image.
-            width=cfg.CAMERA_WIDTH, height=cfg.CAMERA_HEIGHT, update_period=0.,
-            data_types=['rgb', 'distance_to_image_plane'],
+            width=self.width, height=self.height, update_period=0.,
+            data_types=['rgb'] if rgb_only else ['rgb', 'distance_to_image_plane'],
             offset=CameraCfg.OffsetCfg(pos=(0., 0., 0.), rot=(1., 0., 0., 0.), convention='ros'),
             spawn=sim_utils.PinholeCameraCfg(focal_length=cfg.CAMERA_FOCAL_LENGTH_MM,
                 horizontal_aperture=cfg.CAMERA_HORIZONTAL_APERTURE_MM,
@@ -89,18 +91,22 @@ class WristCamera:
                 raise RuntimeError('Renderer and pose-view camera order differ; refusing mislabelled images')
             self.output_indices = self.match_camera_order(self.camera_paths, actual)
         rgb = self.numpy(self.camera.data.output['rgb'])[..., :3].astype(np.uint8)
+        self.last_timestamp = physics_timestamp_s
+        frames = self.numpy(self.camera.frame)
+        if self.rgb_only:
+            return [dict(rgb=rgb[i], timestamp_s=float(physics_timestamp_s), frame_id=int(frames[i]))
+                    for i in self.output_indices]
         depth = self.numpy(self.camera.data.output['distance_to_image_plane'])[..., 0].astype(np.float32)
         valid = np.isfinite(depth) & (depth > 0)
         depth[~valid] = 0.
-        self.last_timestamp = physics_timestamp_s
-        frames = self.numpy(self.camera.frame)
         return [dict(rgb=rgb[i], depth=depth[i], depth_valid=valid[i].astype(np.uint8),
             timestamp_s=float(physics_timestamp_s), frame_id=int(frames[i])) for i in self.output_indices]
 
     def metadata(self, env_id=0):
-        return dict(model='ideal_rendered_D405', noise_model='none', depth_type='optical_axis_z_metres',
+        return dict(model='ideal_rendered_D405', noise_model='none',
+            depth_type=None if self.rgb_only else 'optical_axis_z_metres',
             timestamp_source='physics time at explicit forced-render capture; not hardware exposure time',
-            width=cfg.CAMERA_WIDTH, height=cfg.CAMERA_HEIGHT,
+            width=self.width, height=self.height,
             prim_path=self.camera_paths[env_id], sensor_output_index=self.output_indices[env_id],
             intrinsic_matrix=self.numpy(self.camera.data.intrinsic_matrices)[self.output_indices[env_id]].tolist(),
             position_in_gripper_m=list(cfg.CAMERA_POSITION_M),
@@ -287,8 +293,8 @@ class EpisodeRecorder:
 class WristCameraBatch:
     """One render per timestamp for all wrist cameras; no physics stepping."""
 
-    def __init__(self, articulation_paths):
-        self.camera = WristCamera(articulation_paths)
+    def __init__(self, articulation_paths, **camera_options):
+        self.camera = WristCamera(articulation_paths, **camera_options)
         self.timestamp = None
         self.frames = None
 

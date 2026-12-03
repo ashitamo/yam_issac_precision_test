@@ -3,48 +3,182 @@
 import argparse
 from pathlib import Path
 import pickle
+from tempfile import NamedTemporaryFile
+import time
 
 import numpy as np
+import env_config as cfg
 
-from hil_yam_env import YamInsertion
+from hil_yam_env import WRIST_RESOLUTIONS, YamInsertion
+
+
+class CollectionPanel:
+    def __init__(self, *, title='YAM Demo Collection'):
+        import omni.ui as ui
+
+        self.paused = False
+        self.reset_requested = False
+        self.success_requested = False
+        self.window = ui.Window(title, width=420, height=135)
+        with self.window.frame:
+            with ui.VStack(spacing=6):
+                self.status = ui.Label('Preparing pregrasp...')
+                with ui.HStack(spacing=6):
+                    ui.Button('Reset episode', clicked_fn=self.request_reset)
+                    ui.Button('Mark success', clicked_fn=self.request_success)
+                    self.pause = ui.Button('Pause', clicked_fn=self.toggle_pause)
+
+    def request_reset(self):
+        self.success_requested = False
+        self.reset_requested = True
+
+    def request_success(self):
+        self.reset_requested = False
+        self.success_requested = True
+
+    def toggle_pause(self):
+        self.paused = not self.paused
+        self.pause.text = 'Resume' if self.paused else 'Pause'
+
+    def wait_for_reset(self, env):
+        while not self.reset_requested and env.launcher.app.is_running():
+            env.sim.render()
+            time.sleep(.02)
+
+
+def save_transitions(path, transitions):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = None
+    try:
+        with NamedTemporaryFile(dir=path.parent, suffix='.tmp', delete=False) as stream:
+            temp = Path(stream.name)
+            pickle.dump(transitions, stream)
+        temp.replace(path)
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--output', required=True, type=Path)
+    parser.add_argument('--output', type=Path, default=Path('hil_serl_data/demos') / time.strftime('demo_%Y%m%d_%H%M%S.pkl'))
     parser.add_argument('--episodes', type=int, default=20)
-    parser.add_argument('--device', default='cuda:0')
+    parser.add_argument('--device', default='cpu')
+    parser.add_argument('--solver-profile', choices=('fast', 'reference'), default='fast')
+    parser.add_argument('--reset-jitter', action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument('--firm-grip', action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument('--workspace', action=argparse.BooleanOptionalAction, default=True,
+                        help='Use the same TCP workspace limits as the training actor')
+    parser.add_argument('--hd-wrist', action='store_true', help='Render wrist RGB at 640x360 before policy cropping')
+    parser.add_argument('--wrist-resolution', choices=WRIST_RESOLUTIONS,
+                        help='Wrist render resolution (legacy, hd, or 720p)')
+    parser.add_argument('--wrist-crop', type=float, default=1., help='Fraction of the centered square wrist image')
+    parser.add_argument('--max-translation-mm-s', type=float, help='Optional TCP translation speed limit (mm/s of simulation time)')
+    parser.add_argument('--max-rotation-rad-s', type=float, help='Optional TCP angular speed limit (rad/s of simulation time)')
+    parser.add_argument('--seed', type=int, help='Seed for the randomized reset sequence')
+    parser.add_argument('--impedance', action=argparse.BooleanOptionalAction, default=False,
+                        help='Enable TCP impedance control (default: position IK)')
     parser.add_argument('--human', action='store_true', help='Use Xbox or keyboard in the simulator window')
+    parser.add_argument('--fixed-gripper', action='store_true', help='Collect six arm actions with the peg held closed')
+    parser.add_argument('--near-start', action='store_true', help='Start the peg tip near the hole')
     args = parser.parse_args()
     if args.episodes < 1 or args.output.exists():
         parser.error('Use a positive episode count and a new output file')
-    env = YamInsertion(device=args.device, headless=not args.human, intervention=args.human,
+    if not 0. < args.wrist_crop <= 1.:
+        parser.error('--wrist-crop must be in (0, 1]')
+    for limit in (args.max_translation_mm_s, args.max_rotation_rad_s):
+        if limit is not None and (not np.isfinite(limit) or limit <= 0):
+            parser.error('TCP speed limits must be finite and positive')
+    print(f'[HIL] Demo file: {args.output.resolve()}', flush=True)
+    print(f'[HIL] Arm control: {"TCP impedance" if args.impedance else "position IK"}', flush=True)
+    env = YamInsertion(device=args.device, headless=not args.human, intervention=args.human, manual=args.human and not args.fixed_gripper, near_start=args.near_start,
+                       solver_profile=args.solver_profile, impedance=args.impedance, reset_jitter=args.reset_jitter,
+                       limit_workspace=args.workspace, firm_grip=args.firm_grip,
+                       max_rotation_rad_s=args.max_rotation_rad_s,
+                       max_translation_mm_s=args.max_translation_mm_s,
+                       hd_wrist=args.hd_wrist,
+                       wrist_resolution=args.wrist_resolution,
+                       wrist_crop=args.wrist_crop,
                        diagnostics=args.output.with_name(args.output.stem + '_diagnostics'))
-    transitions = []
     try:
-        for episode in range(args.episodes):
-            obs, _ = env.reset()
-            while True:
-                if args.human:
-                    next_obs, reward, terminated, truncated, info = env.step(np.zeros(6, dtype=np.float32))
-                else:
-                    next_obs, reward, terminated, truncated, info = env.step_expert()
-                assert env.observation_space.contains(next_obs)
-                transitions.append(dict(observations=obs, next_observations=next_obs,
-                    actions=info['executed_action'], rewards=reward, masks=1.0 - terminated,
-                    dones=terminated, infos=info))
-                obs = next_obs
-                if terminated or truncated:
-                    if not info['success']:
-                        raise RuntimeError(f'Demo {episode + 1} failed: {info["reason"]}, '
-                                           f'radial violation {info["max_radial_violation_m"]:.6f} m')
-                    print(f'Demo {episode + 1}/{args.episodes} passed ({len(transitions)} total steps)', flush=True)
-                    break
+        panel = CollectionPanel() if args.human else None
+        collect(env, args, panel)
+    finally:
+        env.close()
+
+
+def collect(env, args, panel):
+    transitions = []
+    completed = 0
+    idle = np.zeros(6, dtype=np.float32)
+    seed = getattr(args, 'seed', None)
+    while completed < args.episodes and env.launcher.app.is_running():
+        if panel is not None:
+            panel.reset_requested = False
+            panel.success_requested = False
+        attempt = []
+        started = time.perf_counter()
+        obs, reset_info = env.reset(seed=seed)
+        seed = None
+        if 'reset_xy_offset_m' in reset_info:
+            x, y = (value * 1000. for value in reset_info['reset_xy_offset_m'])
+            print(f'[HIL] Pregrasp offset: X {x:+.2f} mm, Y {y:+.2f} mm', flush=True)
+        print(f'[HIL] Pregrasp reset ready in {time.perf_counter() - started:.2f} s', flush=True)
+        if panel is not None:
+            panel.status.text = f'Saved {completed}/{args.episodes} | {cfg.HIL_EPISODE_TIMEOUT_S:g} s per episode'
+            if getattr(args, 'fixed_gripper', False):
+                print('[HIL] Ready. Fixed gripper; use PS2, Xbox or keyboard to move.', flush=True)
+            else:
+                print('[HIL] Ready. Keyboard: 9/3 up/down, 5 open, 0 close. Xbox: A/B open/close.',
+                  flush=True)
+        while env.launcher.app.is_running():
+            if panel is not None and panel.reset_requested:
+                break
+            if panel is not None and panel.paused and not panel.success_requested:
+                env.sim.render()
+                time.sleep(.02)
+                continue
+            if panel is not None:
+                next_obs, reward, terminated, truncated, info = env.step(idle)
+            else:
+                next_obs, reward, terminated, truncated, info = env.step_expert()
+            if panel is not None and panel.reset_requested:
+                break
+            if panel is not None and panel.success_requested:
+                reward, terminated, truncated = 1., True, False
+                info.update(success=True, reason='operator_success')
+            assert env.observation_space.contains(next_obs)
+            action = info['executed_action']
+            if panel is not None and not getattr(args, 'fixed_gripper', False):
+                jaw = 1. if info['cartesian_action'][6] > env.closed_opening + 1e-6 else -1.
+                action = np.append(action, np.float32(jaw))
+            attempt.append(dict(observations=obs, next_observations=next_obs,
+                                actions=action, rewards=reward, masks=1.0 - terminated,
+                                dones=terminated, infos=info))
+            obs = next_obs
+            if not (terminated or truncated):
+                continue
+            if info['success']:
+                transitions.extend(attempt)
+                completed += 1
+                if panel is not None:
+                    save_transitions(args.output, transitions)
+                print(f'Demo {completed}/{args.episodes} passed ({len(transitions)} total steps)', flush=True)
+                status = f'Saved {completed}/{args.episodes}.'
+            else:
+                status = (f'Attempt failed: {info["reason"]}, '
+                          f'radial violation {info["max_radial_violation_m"] * 1000:.3f} mm')
+                print(status, flush=True)
+                if panel is None:
+                    raise RuntimeError(status)
+            if panel is not None and completed < args.episodes:
+                panel.status.text = f'{status} Click Reset episode.'
+                panel.wait_for_reset(env)
+            break
+    if panel is None and completed == args.episodes:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         with args.output.open('xb') as stream:
             pickle.dump(transitions, stream)
-    finally:
-        env.close()
 
 
 if __name__ == '__main__':

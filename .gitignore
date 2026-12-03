@@ -1,6 +1,7 @@
 # Generated datasets / simulation results: keep only the folder guides.
 /data/*
 !/data/README.md
+/hil_serl_data/
 /outputs/*
 !/outputs/README.md
 /validation/

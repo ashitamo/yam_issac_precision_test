@@ -12,13 +12,27 @@ from scipy.spatial.transform import Rotation
 from env_yam import tensor
 
 
+def arm_forward_kinematics(joints, angles, tcp_offset):
+    transform = np.eye(4)
+    for joint, angle in zip(joints, angles):
+        origin = joint.find("origin")
+        rotation = Rotation.from_euler("xyz", np.fromstring(origin.get("rpy"), sep=" "))
+        axis = np.fromstring(joint.find("axis").get("xyz"), sep=" ")
+        local = np.eye(4)
+        local[:3, :3] = (rotation * Rotation.from_rotvec(axis * angle)).as_matrix()
+        local[:3, 3] = np.fromstring(origin.get("xyz"), sep=" ")
+        transform = transform @ local
+    return (transform[:3, 3] + transform[:3, :3] @ tcp_offset,
+            Rotation.from_matrix(transform[:3, :3]))
+
+
 class GraspValidation:
     """Grasp, lift, transfer, align, and insert a peg with bounded stages."""
 
     def __init__(self, robot, peg, clearance_mm=0.5, yaw_deg=cfg.GRASP_YAW_DEG,
                  preload_mm=cfg.GRASP_PRELOAD_MM, hole_radius_m=None, *, env_id=0,
                  env_origin=None, output_dir=None, workpiece_position=None, defer_commands=False,
-                 observation=None):
+                 observation=None, pregrasp_opening=None):
         self.env_id = int(env_id)
         self.env_origin = np.zeros(3) if env_origin is None else np.asarray(env_origin, dtype=float)
         self.output_dir = Path(cfg.OUTPUT_DIR if output_dir is None else output_dir)
@@ -106,8 +120,14 @@ class GraspValidation:
         self.commanded_q = np.array([robot.config.initial_joint_positions[f"joint{i}"] for i in range(1, 7)])
         if observation is not None:
             self.commanded_q = observation["joint_position"][self.env_id].detach().cpu().numpy().copy()
-        self.target_q = self.solve_ik(self.stages[0][1])
-        print("[EXPERT] Starting approach", flush=True)
+        if pregrasp_opening is None:
+            self.target_q = self.solve_ik(self.stages[0][1])
+        else:
+            position, self.orientation = self._ee_pose()
+            self.hold_reference = self.orientation.inv().apply(self._peg_position() - position)
+            self.stages = [('hold', position.copy(), pregrasp_opening)]
+            self.target_q = self.commanded_q.copy()
+        print(f"[EXPERT] Starting {self.stages[0][0]}", flush=True)
 
     def set_observation(self, observation):
         if self.observation_source != "shared_env":
@@ -187,17 +207,7 @@ class GraspValidation:
         return self.robot.get_gripper_opening() if self.env_id == 0 else self.robot.get_gripper_opening(self.env_id)
 
     def fk(self, q):
-        transform = np.eye(4)
-        for joint, angle in zip(self.joints, q):
-            origin = joint.find("origin")
-            rotation = Rotation.from_euler("xyz", np.fromstring(origin.get("rpy"), sep=" "))
-            axis = np.fromstring(joint.find("axis").get("xyz"), sep=" ")
-            local = np.eye(4)
-            local[:3, :3] = (rotation * Rotation.from_rotvec(axis * angle)).as_matrix()
-            local[:3, 3] = np.fromstring(origin.get("xyz"), sep=" ")
-            transform = transform @ local
-        return (transform[:3, 3] + transform[:3, :3] @ self.robot.config.ee_position_in_gripper_m,
-                Rotation.from_matrix(transform[:3, :3]))
+        return arm_forward_kinematics(self.joints, q, self.robot.config.ee_position_in_gripper_m)
 
     def solve_ik(self, target, warm_start_only=False):
         def residual(q):
@@ -560,7 +570,8 @@ class GraspValidation:
 
 
 class ParallelExpert:
-    def __init__(self, scene, output_dir, clearance_mm=0.5, *, observation=None, flat_single_report=False):
+    def __init__(self, scene, output_dir, clearance_mm=0.5, *, observation=None, flat_single_report=False,
+                 pregrasp_opening=None):
         self.scene = scene
         self.output_dir = Path(output_dir)
         self.flat_single_report = flat_single_report
@@ -568,6 +579,7 @@ class ParallelExpert:
             raise ValueError('Flat reports are only valid for a single environment')
         self.origins = scene.scene.env_origins.detach().cpu().numpy()
         self.clearance_mm = clearance_mm
+        self.pregrasp_opening = pregrasp_opening
         self.observation = observation
         self.shared_observation_mode = observation is not None
         self.episode_ids = [0] * scene.num_envs
@@ -584,7 +596,8 @@ class ParallelExpert:
         return GraspValidation(self.scene.robot, self.scene.peg, self.clearance_mm,
             hole_radius_m=self.scene.hole_radius_m, env_id=env_id,
             env_origin=self.origins[env_id], workpiece_position=self.scene.workpiece_positions[env_id],
-            output_dir=folder, defer_commands=True, observation=self.observation)
+            output_dir=folder, defer_commands=True, observation=self.observation,
+            pregrasp_opening=self.pregrasp_opening)
 
     def reset(self, env_ids, *, reset_scene=True, observation=None):
         """Start fresh episodes only in completed rows, retaining old reports.

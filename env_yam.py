@@ -5,6 +5,7 @@ Simulator-only imports occur when constructing a scene, after AppLauncher.
 """
 
 from dataclasses import replace
+from collections import deque
 import numpy as np
 import torch
 import trimesh
@@ -103,7 +104,8 @@ class ParallelYamScene:
     scheduler. Reset does not restart SimulationContext or change other rows.
     """
 
-    def __init__(self, sim, num_envs=4, clearance_mm=0.5, workpiece_positions=None):
+    def __init__(self, sim, num_envs=4, clearance_mm=0.5, workpiece_positions=None, *,
+                 highlight_hole=False, firm_grip=False):
         # Simulator imports stay lazy so contracts and CPU tests need no Kit app.
         from pxr import Gf, UsdGeom, UsdPhysics
         import isaaclab.sim as sim_utils
@@ -131,6 +133,10 @@ class ParallelYamScene:
             gripper_velocity_limit_sim=cfg.GRIPPER_VELOCITY_LIMIT_M_S,
             gripper_stiffness=cfg.GRIPPER_STIFFNESS_N_M,
             gripper_damping=cfg.GRIPPER_DAMPING_N_S_M)
+        if firm_grip:
+            robot_cfg = replace(robot_cfg, finger_static_friction=4., finger_dynamic_friction=3.,
+                                gripper_effort_limit_sim=cfg.HIL_GRIP_FORCE_LIMIT_N,
+                                gripper_stiffness=cfg.HIL_GRIP_STIFFNESS_N_M)
         YamRobot.spawn_asset(robot_cfg)
         table = sim_utils.CuboidCfg(size=cfg.TABLE_SIZE_M,
                                     collision_props=sim_utils.CollisionPropertiesCfg())
@@ -153,7 +159,16 @@ class ParallelYamScene:
         mesh.CreateFaceVertexCountsAttr([3] * len(mesh_data.faces))
         mesh.CreateFaceVertexIndicesAttr(mesh_data.faces.flatten().tolist())
         mesh.CreateSubdivisionSchemeAttr("none")
-        mesh.CreateDisplayColorAttr([Gf.Vec3f(*cfg.WORKPIECE_COLOR)])
+        if highlight_hole:
+            vertex_radii = np.linalg.norm(vertices[:, :2], axis=1)
+            on_bore = np.isclose(vertex_radii, cfg.HOLE_DIAMETER_MM / 2000, rtol=0, atol=1e-6)
+            bore_faces = on_bore[mesh_data.faces].all(axis=1)
+            surface = Gf.Vec3f(*cfg.HIL_WORKPIECE_SURFACE_COLOR)
+            wall = Gf.Vec3f(*cfg.HIL_HOLE_WALL_COLOR)
+            mesh.CreateDisplayColorPrimvar(UsdGeom.Tokens.uniform).Set(
+                [wall if is_bore else surface for is_bore in bore_faces])
+        else:
+            mesh.CreateDisplayColorAttr([Gf.Vec3f(*cfg.WORKPIECE_COLOR)])
         mesh.AddTranslateOp().Set(Gf.Vec3d(*self.workpiece_positions[0]))
         UsdPhysics.CollisionAPI.Apply(mesh.GetPrim())
         UsdPhysics.MeshCollisionAPI.Apply(mesh.GetPrim()).CreateApproximationAttr("none")
@@ -162,7 +177,8 @@ class ParallelYamScene:
         peg_spawn = sim_utils.CylinderCfg(
             radius=(cfg.HOLE_DIAMETER_MM - 2 * clearance_mm) / 2000,
             height=cfg.PEG_LENGTH_M,
-            visual_material=sim_utils.PreviewSurfaceCfg(diffuse_color=cfg.PEG_COLOR),
+            visual_material=sim_utils.PreviewSurfaceCfg(
+                diffuse_color=cfg.HIL_PEG_COLOR if highlight_hole else cfg.PEG_COLOR),
             rigid_props=sim_utils.RigidBodyPropertiesCfg(
                 max_depenetration_velocity=cfg.PEG_MAX_DEPENETRATION_M_S,
                 solver_position_iteration_count=cfg.PEG_POSITION_ITERATIONS,
@@ -259,7 +275,7 @@ class YamPickInsertEnv:
     ACTION_SCHEMA = 'joint_position_opening_v1'
 
     def __init__(self, scene, clearance_mm=.5, control_period_s=None, max_episode_seconds=120.,
-                 *, require_release=True):
+                 *, require_release=True, success_depth_m=None):
         self.scene = scene
         self.robot = scene.robot
         self.num_envs = scene.num_envs
@@ -273,6 +289,8 @@ class YamPickInsertEnv:
             raise ValueError('Episode timeout must be positive')
         self.max_episode_seconds = max_episode_seconds
         self.require_release = require_release
+        self.release_eligible = np.ones(self.num_envs, dtype=bool)
+        self.success_depth_m = success_depth_m
         self.peg_diameter = (cfg.HOLE_DIAMETER_MM - 2 * clearance_mm) / 1000
         self.global_steps = 0
         self.episode_steps = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
@@ -289,6 +307,14 @@ class YamPickInsertEnv:
         self.last_action = torch.zeros((self.num_envs, 7), device=self.device)
         self.legacy_pose_reads = False  # paired performance reference only
         self.profile_seconds = None
+        self.lean_step = False
+        self.terminal_observer = None
+        self.hil_held_insertion = False
+        self.held_speed_window_steps = 0
+        self.held_position_history = [deque() for _ in range(self.num_envs)]
+        self.enforce_contact_history = True
+        self.enforce_radial_history = True
+        self.arm_impedance_effort = None
 
     def reset(self, env_ids=None):
         ids = torch.arange(self.num_envs, device=self.device) if env_ids is None else torch.as_tensor(env_ids, device=self.device)
@@ -308,7 +334,9 @@ class YamPickInsertEnv:
         self.success[ids] = False
         for index in ids.cpu().tolist():
             self.was_lifted[index] = False
+            self.release_eligible[index] = True
             self.settle_seconds[index] = 0.
+            self.held_position_history[index].clear()
             self.max_radial_violation[index] = 0.
             self.max_bottom_penetration[index] = 0.
             self.reasons[index] = ''
@@ -345,6 +373,8 @@ class YamPickInsertEnv:
         if not cfg.GRAVITY_COMPENSATION_ENABLED:
             ff.zero_()
         ff[:, self.robot.gripper_joint_indices] = 0.
+        if self.arm_impedance_effort is not None:
+            ff[:, self.robot.arm_joint_indices] += self.arm_impedance_effort
         self.robot.set_feedforward_effort_target(ff)
 
     def get_observations(self):
@@ -382,11 +412,21 @@ class YamPickInsertEnv:
                 peg_linear_velocity=tensor(peg.data.root_lin_vel_w).detach().clone(),
                 hole_position_base=on_device(self.scene.workpiece_positions)))
 
-    def _update_task(self):
-        obs = self.get_observations()
-        pose = obs['privileged']['peg_pose_base'].cpu().numpy()
-        speed = obs['privileged']['peg_linear_velocity'].norm(dim=1).cpu().numpy()
-        opened = obs['gripper_opening'][:, 0].cpu().numpy() >= cfg.GRASP_OPENING_M - cfg.CLOSE_GAP_TOLERANCE_M
+    def _update_task(self, *, minimal=False):
+        obs = None if minimal else self.get_observations()
+        if minimal:
+            peg = self.scene.peg.data
+            pose = torch.cat([tensor(peg.root_pos_w) - self.scene.scene.env_origins,
+                              wxyz_to_xyzw(tensor(peg.root_quat_w))], dim=1).cpu().numpy()
+            speed = tensor(peg.root_lin_vel_w).norm(dim=1).cpu().numpy()
+            q = tensor(self.robot.articulation.data.joint_pos)
+            opening = (-2 * q[:, self.robot.gripper_joint_indices].mean(dim=1)
+                       - self.robot.config.gripper_contact_overlap_m).clamp(0., self.robot.max_gripper_opening_m)
+        else:
+            pose = obs['privileged']['peg_pose_base'].cpu().numpy()
+            speed = obs['privileged']['peg_linear_velocity'].norm(dim=1).cpu().numpy()
+            opening = obs['gripper_opening'][:, 0]
+        opened = opening.cpu().numpy() >= cfg.GRASP_OPENING_M - cfg.CLOSE_GAP_TOLERANCE_M
         active = (~(self.terminated | self.truncated)).cpu().tolist()
         for index in range(self.num_envs):
             if not active[index]:
@@ -402,18 +442,34 @@ class YamPickInsertEnv:
                     max(0., metric['radial_envelope'] - self.scene.hole_radius_m))
                 self.max_bottom_penetration[index] = max(self.max_bottom_penetration[index], max(0., table_top - metric['lowest_z']))
             if self.require_release:
-                ready = release_ready(opened[index], metric['tip'][2], speed[index],
-                    metric['geometry_inside'], metric['depth'])
+                ready = self.release_eligible[index] and release_ready(opened[index], metric['tip'][2], speed[index],
+                    metric['geometry_inside'], metric['depth'], success_depth_m=self.success_depth_m)
                 hold_seconds = cfg.RELEASE_SETTLE_HOLD_S
+            elif self.hil_held_insertion:
+                from env_task import held_hil_inside
+                ready = (metric['depth'] >= self.success_depth_m
+                         and held_hil_inside(metric, self.scene.hole_radius_m, top[2]))
+                hold_seconds = 2 * cfg.POLICY_PERIOD_S
             else:
-                ready = (metric['geometry_inside'] and metric['depth'] >= cfg.INSERTION_SUCCESS_DEPTH_M
-                    and speed[index] <= cfg.RELEASE_MAX_PEG_SPEED_M_S)
+                measured_speed = speed[index]
+                if self.held_speed_window_steps:
+                    history = self.held_position_history[index]
+                    history.append(pose[index, :3].copy())
+                    if len(history) > self.held_speed_window_steps:
+                        previous = history.popleft()
+                        measured_speed = np.linalg.norm(pose[index, :3] - previous) / (
+                            self.held_speed_window_steps * self.physics_dt)
+                depth_threshold = self.success_depth_m if self.success_depth_m is not None else cfg.INSERTION_SUCCESS_DEPTH_M
+                ready = (metric['geometry_inside'] and metric['depth'] >= depth_threshold
+                    and measured_speed <= cfg.RELEASE_MAX_PEG_SPEED_M_S)
                 hold_seconds = cfg.INSERTION_VERIFY_HOLD_S
             ready = self.was_lifted[index] and ready
             self.settle_seconds[index] = self.settle_seconds[index] + self.physics_dt if ready else 0.
             if ready and self.settle_seconds[index] >= hold_seconds:
                 self.terminated[index] = True
-                passed = contact_gate_pass(self.max_radial_violation[index], self.max_bottom_penetration[index])
+                passed = contact_gate_pass(self.max_radial_violation[index], self.max_bottom_penetration[index],
+                                           check_radial=self.enforce_radial_history)
+                passed = passed or not self.enforce_contact_history
                 self.success[index] = passed
                 self.reasons[index] = 'success' if passed else 'contact_violation'
             elif self.episode_steps[index].item() * self.physics_dt >= self.max_episode_seconds:
@@ -444,11 +500,17 @@ class YamPickInsertEnv:
             self.global_steps += 1
             self.episode_steps[~(self.terminated | self.truncated)] += 1
             stamp = clock()
-            obs = self._update_task()
+            obs = self._update_task(minimal=self.lean_step and physics_observer is None
+                                    and substep != self.substeps - 1)
             charge('observations_and_task', stamp)
             done = self.terminated | self.truncated
             for index in torch.where(done & ~before_done)[0].cpu().tolist():
-                self.terminal_observations.setdefault(index, self._observation_row(obs, index))
+                if index not in self.terminal_observations:
+                    full_obs = obs if obs is not None else self.get_observations()
+                    terminal = self._observation_row(full_obs, index)
+                    self.terminal_observations[index] = terminal
+                    if self.terminal_observer is not None:
+                        self.terminal_observer(terminal)
             if physics_observer is not None:
                 stamp = clock()
                 physics_observer(self.physics_dt, obs)
@@ -519,7 +581,7 @@ def bound_expert_reference(action):
 class CartesianYamEnv:
     ACTION_SCHEMA = 'base_measured_delta_rotvec_absolute_opening_v1'
 
-    def __init__(self, low_level_env, *, controller=None, jacobian_provider=None):
+    def __init__(self, low_level_env, *, controller=None, jacobian_provider=None, impedance=False):
         self.env = low_level_env
         self.num_envs = low_level_env.num_envs
         self.device = low_level_env.device
@@ -529,7 +591,21 @@ class CartesianYamEnv:
         self.servo_steps = round(self.period / low_level_env.control_period)
         if self.servo_steps not in (2, 4, 8) or abs(self.servo_steps * low_level_env.control_period - self.period) > 1e-12:
             raise ValueError('Expected 2, 4 or 8 servo steps per 30 Hz action')
-        if controller is None:
+        self.impedance = impedance
+        if impedance:
+            from isaaclab.utils.math import compute_pose_error
+
+            art = self.env.robot.articulation
+            ids = self.env.robot.arm_joint_indices
+            zeros = torch.zeros((self.num_envs, len(ids)), device=self.device)
+            art.write_joint_stiffness_to_sim(zeros, joint_ids=ids)
+            # Passive joint damping keeps near-null-space motion dissipative.
+            art.write_joint_damping_to_sim(torch.full_like(zeros, .8), joint_ids=ids)
+            self.pose_error = compute_pose_error
+            self.stiffness = zeros.new_tensor([450., 450., 1300., 14., 14., 10.])
+            self.damping = zeros.new_tensor([22., 22., 34., .75, .75, .6])
+            self.wrench_limit = zeros.new_tensor([6., 6., 12., 2., 2., 2.])
+        elif controller is None:
             from isaaclab.controllers import DifferentialIKController, DifferentialIKControllerCfg
             controller = DifferentialIKController(DifferentialIKControllerCfg(command_type='pose',
                 use_relative_mode=False, ik_method='dls', ik_params={'lambda_val': cfg.CARTESIAN_IK_DAMPING}),
@@ -539,6 +615,7 @@ class CartesianYamEnv:
         self.jacobian_provider = jacobian_provider or self.env.robot.get_ee_jacobian_base
         self.last_joint_target = None
         self.boundary_observation = None
+        self.impedance_target = None
 
     def reset(self, env_ids=None):
         obs, info = self.env.reset(env_ids)
@@ -547,7 +624,13 @@ class CartesianYamEnv:
             self.last_joint_target = obs['joint_position'].clone()
         else:
             self.last_joint_target[ids] = obs['joint_position'][ids]
-        self.controller.reset(ids)
+        if self.controller is not None:
+            self.controller.reset(ids)
+        if self.impedance:
+            if self.impedance_target is None:
+                self.impedance_target = obs['ee_pose_base'].clone()
+            else:
+                self.impedance_target[ids] = obs['ee_pose_base'][ids]
         self.boundary_observation = obs
         return obs, dict(**info, policy_action_schema=self.ACTION_SCHEMA, policy_period_s=self.period)
 
@@ -570,7 +653,7 @@ class CartesianYamEnv:
             raise ValueError('Opening must be absolute total aperture in metres')
         return actions
 
-    def step(self, actions, *, render=False, physics_observer=None):
+    def step(self, actions, *, render=False, physics_observer=None, project_target=None):
         if self.boundary_observation is None:
             raise RuntimeError('reset() required')
         actions = self._validate(actions)
@@ -579,10 +662,24 @@ class CartesianYamEnv:
             raise RuntimeError('Reset through the Cartesian wrapper, not its underlying environment')
         if bool((obs['physics_timestamp_s'] != self.env.global_steps * self.env.physics_dt).any()):
             raise RuntimeError('Low-level environment advanced outside the Cartesian wrapper')
-        # Freeze the absolute target ONCE at the policy boundary.
-        target_array = compose_target(obs['ee_pose_base'].detach().cpu().numpy(), actions.detach().cpu().numpy())
+        # Hold the impedance equilibrium across policy steps. Bound its lead
+        # so an operator pushing into a hard contact cannot wind up the spring.
+        anchor = self.impedance_target if self.impedance else obs['ee_pose_base']
+        target_array = compose_target(anchor.detach().cpu().numpy(), actions.detach().cpu().numpy())
+        if self.impedance:
+            measured = obs['ee_pose_base'].detach().cpu().numpy()
+            error = encode_reference(measured, target_array, actions[:, 6].cpu().numpy())
+            error[:, :3] = np.clip(error[:, :3], -.010, .010)
+            rotation = error[:, 3:6]
+            rotation *= np.minimum(1., .12 / np.maximum(np.linalg.norm(rotation, axis=1, keepdims=True), 1e-9))
+            target_array = compose_target(measured, error)
+        if project_target is not None:
+            target_array = project_target(target_array)
         target = torch.as_tensor(target_array, device=self.device, dtype=torch.float32)
-        self.controller.set_command(target)
+        if self.impedance:
+            self.impedance_target = target
+        if self.controller is not None:
+            self.controller.set_command(target)
         before_done = (self.env.terminated | self.env.truncated).clone()
         reward = torch.zeros(self.num_envs, device=self.device)
         final = {}
@@ -592,8 +689,21 @@ class CartesianYamEnv:
         slew_flags = []
         limit_flags = []
         for servo in range(self.servo_steps):
-            proposal = self.controller.compute(obs['ee_pose_base'][:, :3], obs['ee_pose_base'][:, 3:],
-                self.jacobian_provider(), obs['joint_position'])
+            jacobian = self.jacobian_provider()
+            if self.impedance:
+                pose = obs['ee_pose_base']
+                position, rotation = self.pose_error(pose[:, :3], xyzw_to_wxyz(pose[:, 3:]),
+                                                     target[:, :3], xyzw_to_wxyz(target[:, 3:]))
+                velocity = (jacobian @ obs['joint_velocity'].unsqueeze(-1)).squeeze(-1)
+                wrench = self.stiffness * torch.cat([position, rotation], dim=1) - self.damping * velocity
+                wrench = wrench.clamp(-self.wrench_limit, self.wrench_limit)
+                effort = (jacobian.transpose(-1, -2) @ wrench.unsqueeze(-1)).squeeze(-1)
+                self.env.arm_impedance_effort = effort.masked_fill(
+                    (self.env.terminated | self.env.truncated)[:, None], 0.)
+                proposal = obs['joint_position']
+            else:
+                proposal = self.controller.compute(obs['ee_pose_base'][:, :3], obs['ee_pose_base'][:, 3:],
+                    jacobian, obs['joint_position'])
             limit = cfg.ARM_COMMAND_SPEED_RAD_S * self.env.control_period
             slew_flags.append((proposal - self.last_joint_target).abs() > limit)
             q_target = self.last_joint_target + (proposal - self.last_joint_target).clamp(-limit, limit)
