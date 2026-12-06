@@ -333,5 +333,4 @@ Ubuntu 長任務建議放在新開的 tmux session，另存 log；SSH 斷線不�
 分片與 missing-case 遷移 → 固定 Train/Validation/Evaluation manifests → 正式補收
 與資料驗收 → loader／ACT／DP pilot。
 現有 3060 測試時間不能直接套用到 4090×2，應重新量測含相機與寫檔的成功吞吐。
-詳細舊測試見 docs/EXPERT_SPEED_VALIDATION.md、PRECISION_SUBSET_RESULT.md、
-REPEATED_ROLLOUT_VALIDATION.md；版本舊的結果不自動代表新機驗收通過。
+舊測試涵蓋 expert 吞吐、0.10 mm 小樣本精度與連續回合。新機需重新驗收。

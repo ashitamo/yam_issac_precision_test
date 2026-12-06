@@ -5,24 +5,6 @@
 `record_expert_data.py` 已取代舊 test_dataset_pilot.py；各回合存 data/，
 四個孔位各兩回合的收集與回播 8/8 通過。支援固定孔位 barrier reset，
 另已提供 --all_grid 四公差各 289 點的跨批次 supervisor；正式 split 尚未建立。
-Ubuntu／雙卡與中斷資料接手現況見 [HANDOVER](../HANDOVER.md)。
-53 個 CPU 測試與四相機 native preflight 通過。效能數據及低迭代候選限制
-見 EXPERT_SPEED_VALIDATION.md；不能把 CPU 失敗案例算成可用吞吐。
-
-## 先前整併回歸（歷史）
-
-- 根目錄 Python 由 31 支減為 26 支；6 個舊模組刪除、新增合併的 env_dataset。
-- 46 個 CPU 單位測試通過，包括舊 module import 殘留檢查。
-- `outputs/consolidated_cartesian_v1/`：中心／遠角原生完整任務 2/2，Jacobian 檢查通過。
-- `data/consolidated_rgbd_pilot_v1/`：399 action／400 幀 RGB-D，時間對齊通過；
-  保存 action 回播成功，最大 TCP 差 0.214 mm。舊 pilot 未覆寫。
-- 僅整併結構，未改控制／物理頻率、PD、摩擦力、成功門檻；不宣稱效能改善。
-- `outputs/consolidated_viewer_smoke_v2/`：共用環境 viewer 入口原生 24 步通過，
-  已保存並目視檢查 640×360 相機影像。v1 因把 batched regex 當 USD 建立路徑失敗，
-  v2 使用實際 env prim 路徑修正；這是 headless smoke，不是 GUI 效能或整回合 joint expert 驗證。
-
-舊報告 metadata 仍保留當時檔名／hash，不修改為新版本。來源 fingerprint 改變，
-舊驗證 resume 若拒絕混用版本，應開新輸出目錄，不要強行繞過檢查。
 
 ## 日常入口
 
@@ -58,8 +40,7 @@ archive／validation 的歷史 source_snapshot 不改寫。
 ### 共用介面要點
 
 AppLauncher 先啟動，再建立 SimulationContext、ParallelYamScene，呼叫 sim.reset()。
-YamPickInsertEnv 提供 reset(env_ids)、step(actions)、get_observations()；
-CartesianYamEnv 包裝它提供 policy action，契約見 CARTESIAN_ACTION_CONTRACT.md。
+YamPickInsertEnv 提供 reset(env_ids)、step(actions)、get_observations()。CartesianYamEnv 封裝 policy action。
 joint action 為 joint1..6 絕對 rad＋總開口 m，Cartesian action 不可混用。
 
 環境不自動 reset。第一次 reset 全部列，之後可局部 reset；全域物理時間不歸零，

@@ -7,8 +7,7 @@
 各列各回合寫獨立 HDF5；manifest 記錄 grid_id／env_id／batch_id，split 仍為
 unassigned，不會自行決定 Train/Validation。預覽在 episodes/episode_<id>/。
 固定孔位 worker 整批結束才 reset；另由 --all_grid supervisor 以新場景分批換孔位，
-不移動運行中的靜態碰撞體。campaign manifest 用 cases，worker manifest 用 episodes，
-詳見 [HANDOVER](../HANDOVER.md)。
+不移動運行中的靜態碰撞體。Campaign manifest 用 cases，worker manifest 用 episodes。
 
 影像改用 lossless LZF，16 筆分塊寫入；不改解析度或 depth 數值。
 新增 `servo/measured_timestamp_s`，明確記錄每筆 servo 關節量測時間。

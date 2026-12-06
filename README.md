@@ -1,10 +1,19 @@
 # YAM Pick-and-Insert
 
 > `hil-serl-reproduction` 以 `compat/isaaclab-2.1` 為基底，使用 **Isaac Lab 2.1.0 + Isaac Sim 4.5.0 + Python 3.10**。
-> 固定孔位與預夾 peg 的 HIL-SERL 設定、示範收集與訓練指令見 [HIL-SERL 復現](docs/HIL_SERL_YAM.md)。
+> 固定孔位與預夾 peg 的 HIL-SERL 設定、示範收集與訓練指令見 [HIL-SERL 復現](docs/runbook/hil-serl-yam.md)。
 > 原 Isaac Sim 6 版本保留在 `main`（分支起點 `d234683`）。
 > 已在 Windows／RTX 3060 原生啟動，驗證 reset、Jacobian、Cartesian IK、RGB-D 收錄與 action 回播。
 > **從桌面抓取到開爪落底的完整任務尚未通過驗收**。中心點原始回合接觸幾何超界約 0.23 mm，大於 0.05 mm。Ubuntu 550 驅動仍未驗證。
+
+## HIL-SERL 復現結果
+
+在固定孔位、預夾 peg 與固定閉爪的設定下，policy 已能自主插入 5 mm。真人介入訓練的末段有 19 個全程自主回合，全部成功。
+
+- [收集示範、啟動 learner 與 actor](docs/runbook/hil-serl-yam.md)
+- [續跑 5 mm checkpoint](docs/runbook/resume-5mm-checkpoint.md)
+- [5 mm 成功紀錄與資料位置](docs/experiments/hil-serl-5mm-success.md)
+- [A–E critic target 比較](docs/experiments/critic-target-comparison.md)
 > 下方既有收集統計與效能數字屬於 main，不代表本分支已完成原生驗證。
 
 YAM 夾取白色 peg，搬運至黑色工件並插入、開爪，最後確認 peg 落底。
@@ -173,7 +182,7 @@ policy 與相機保持 30 Hz、物理保持 240 Hz；使用 fast expert。
 純收集 217.4 秒（約 3 分 37 秒），含額外回播 332.2 秒，不含啟動／暖機。
 平均吞吐約每回合 27.2 秒，不代表單回合延遲只有 27.2 秒。
 2 環境同條件對照中，16/4 比 64/16 收集時間短約 39%；單純降 servo 頻率
-沒有明顯加速。詳見 [效能與驗證紀錄](docs/EXPERT_SPEED_VALIDATION.md)。
+沒有明顯加速。詳見 [效能與驗證紀錄](docs/validation/expert-performance.md)。
 LZF 為無損，但檔案可能大於先前 gzip pilot。CPU backend 在此次 lift 測試
 失敗，不建議用於收集；目前通過的是 CUDA 路徑，8／16 環境尚未實測。
 
@@ -249,7 +258,7 @@ python -u record_expert_data.py --all_grid --num_envs 4 \
 | `validation/`、`archive/` | 驗證證據與歷史紀錄 |
 
 `test_*.py` 是手動驗證工具，`unit_test/unittest_*.py` 是 CPU 單元測試，
-不會被 collector 全部自動執行。完整用途見 [CODE_MAP](docs/CODE_MAP.md)。
+不會被 collector 全部自動執行。完整用途見 [CODE_MAP](docs/design/code-map.md)。
 
 ## 5. 開發驗證（一般操作可跳過）
 
@@ -286,12 +295,13 @@ data、outputs、validation、archive 的執行結果不進 Git，僅保留部�
 必要 USD／STL 資產目前合計約 14 MB，直接納入一般 Git，未要求 Git LFS。
 資產來源授權需保留；本次沒有替專案宣告新的開源 license。
 
-- [程式用途與共用介面](docs/CODE_MAP.md)
+- [程式用途與共用介面](docs/design/code-map.md)
 - [詳細交接／Ubuntu 遷移](HANDOVER.md)
-- [Cartesian action 定義](docs/CARTESIAN_ACTION_CONTRACT.md)
-- [HDF5 資料格式](docs/DATASET_SCHEMA_V1.md)
-- [原始實驗規劃](docs/Isaac_Lab_Pick_and_Insert_Experiment_Plan_V1.3.md)
+- [Cartesian action 定義](docs/design/cartesian-action-contract.md)
+- [HDF5 資料格式](docs/design/dataset-schema-v1.md)
+- [原始實驗規劃](docs/isaac-lab-pick-and-insert-plan-v1.3.md)
+- [5 mm 離線 SAC 實驗](docs/experiments/hil-serl-offline-5mm.md)
 
-其餘 `docs/*VALIDATION.md`、precision／profiling 文件是指定版本的驗證紀錄，
+其餘 `docs/validation/`、precision／profiling 文件是指定版本的驗證紀錄，
 不是日常操作前必讀文件。跨批次孔位排程已實作；尚未完成正式 grid split、ACT／DP、
 全網格收集／動態驗收、Ubuntu 實測、雙 GPU 分片及 Cartesian torque impedance control。

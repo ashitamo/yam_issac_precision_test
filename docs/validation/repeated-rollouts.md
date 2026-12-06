@@ -73,3 +73,18 @@ python test_env_interface.py --output_dir outputs/lifecycle_new
 
 固定最終 policy Observation/Action 與 policy／servo 頻率；接相機同步與
 正式 episode recorder，再做少量資料品質檢查。尚未開始訓練資料收集。
+
+## 先前整併回歸（歷史）
+
+- 根目錄 Python 由 31 支減為 26 支；6 個舊模組刪除、新增合併的 env_dataset。
+- 46 個 CPU 單位測試通過，包括舊 module import 殘留檢查。
+- `outputs/consolidated_cartesian_v1/`：中心／遠角原生完整任務 2/2，Jacobian 檢查通過。
+- `data/consolidated_rgbd_pilot_v1/`：399 action／400 幀 RGB-D，時間對齊通過；
+  保存 action 回播成功，最大 TCP 差 0.214 mm。舊 pilot 未覆寫。
+- 僅整併結構，未改控制／物理頻率、PD、摩擦力、成功門檻；不宣稱效能改善。
+- `outputs/consolidated_viewer_smoke_v2/`：共用環境 viewer 入口原生 24 步通過，
+  已保存並目視檢查 640×360 相機影像。v1 因把 batched regex 當 USD 建立路徑失敗，
+  v2 使用實際 env prim 路徑修正；這是 headless smoke，不是 GUI 效能或整回合 joint expert 驗證。
+
+舊報告 metadata 仍保留當時檔名／hash，不修改為新版本。來源 fingerprint 改變，
+舊驗證 resume 若拒絕混用版本，應開新輸出目錄，不要強行繞過檢查。
