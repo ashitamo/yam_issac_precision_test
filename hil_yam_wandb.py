@@ -3,6 +3,34 @@
 from collections import deque
 
 
+def actor_mse_samples(replay_dir, transitions):
+    """Recover episode outcomes from the actor log, including timeout boundaries."""
+    import json
+    import numpy as np
+
+    log = replay_dir.parent / 'actor' / 'actions.jsonl'
+    if not log.is_file():
+        return {}
+    pools = {'sucess_mse': [], 'fail_mse': []}
+    episode = []
+    with log.open(encoding='utf-8') as stream:
+        for row in transitions:
+            event = json.loads(next(stream, '{}'))
+            if (event.get('reward') != row['rewards']
+                    or event.get('terminated') != bool(row['dones'])
+                    or not np.array_equal(np.asarray(event.get('executed_action'), dtype=np.float32),
+                                          row['actions'])):
+                raise ValueError(f'Actor log and replay transitions do not align: {log}')
+            episode.append(row)
+            if event['terminated'] or event['truncated']:
+                if event['reason'] in ('success', 'timeout'):
+                    pools['sucess_mse' if event['success'] else 'fail_mse'].extend(episode)
+                episode.clear()
+    rng = np.random.default_rng(42)
+    return {name: [rows[i] for i in rng.choice(len(rows), min(128, len(rows)), replace=False)]
+            for name, rows in pools.items() if rows}
+
+
 def record_gradient_norms(state_type):
     import jax
     import optax
@@ -82,6 +110,8 @@ def publish_workspace(entity, project):
                 LinePlot(title='Arm critic loss', x='learner_step', y=['critic/critic_loss']),
                 LinePlot(title='Gripper critic loss', x='learner_step', y=['grasp_critic/grasp_critic_loss']),
                 LinePlot(title='Actor loss', x='learner_step', y=['actor/actor_loss']),
+                LinePlot(title='Actor action MSE by episode outcome', x='learner_step',
+                         y=['actor/sucess_mse', 'actor/fail_mse']),
                 LinePlot(title='Gradient norms before optimizer update', x='learner_step',
                          y=[f'{name}/gradient_norm' for name in ('actor', 'critic', 'grasp_critic', 'temperature')]),
                 LinePlot(title='Replay buffer sizes', x='learner_step', y=['buffer/online', 'buffer/demo']),

@@ -20,19 +20,26 @@ def speed_limits(translation=None, rotation=None):
             DEFAULT_ROTATION_RAD_S if rotation is None else rotation)
 
 
-def action_units(translation=None, rotation=None):
+def action_units(translation=None, rotation=None, *, policy_hz=30):
     linear, angular = speed_limits(translation, rotation)
-    return f'tcp_speed_v2/{float(linear)!r}/{float(angular)!r}'
+    units = f'tcp_speed_v2/{float(linear)!r}/{float(angular)!r}'
+    return units if policy_hz == 30 else f'{units}/{policy_hz}Hz'
 
 
 ACTION_UNITS = action_units()
 
 
-def map_arm(values, translation=None, rotation=None, *, inverse=False):
+def gripper_switch_penalty(opening_m, jaw):
+    is_open = opening_m > .9 * cfg.GRASP_OPENING_M
+    switching = (jaw < -.5 and is_open) or (jaw > .5 and not is_open)
+    return -.02 if switching else 0.
+
+
+def map_arm(values, translation=None, rotation=None, *, inverse=False, period_s=cfg.POLICY_PERIOD_S):
     """Map cube coordinates to a speed ball, preserving direction; invert physical commands."""
     vectors = np.asarray(values, dtype=np.float64).reshape(2, 3)
     linear, angular = speed_limits(translation, rotation)
-    limits = np.array([linear / 1000., angular])[:, None] * cfg.POLICY_PERIOD_S
+    limits = np.array([linear / 1000., angular])[:, None] * period_s
     length = np.linalg.norm(vectors, axis=1, keepdims=True)
     peak = np.max(np.abs(vectors), axis=1, keepdims=True)
     numerator, denominator = (length, peak) if inverse else (peak, length)
@@ -40,13 +47,15 @@ def map_arm(values, translation=None, rotation=None, *, inverse=False):
     return (vectors * ratio * (1 / limits if inverse else limits)).ravel().astype(np.float32)
 
 
-def ram_transition(row, translation=None, rotation=None):
+def ram_transition(row, translation=None, rotation=None, *, policy_hz=30):
     """Convert demonstrations from their recorded TCP commands without altering motion."""
     info = row.get('infos', {})
-    units = action_units(translation, rotation)
+    units = action_units(translation, rotation, policy_hz=policy_hz)
     source = row.get('action_units', info.get('action_units'))
     if source == units:
         return row
+    if policy_hz != 30 or (isinstance(source, str) and source.endswith('Hz')):
+        raise ValueError(f'Replay action units {source!r} do not match {units!r}.')
     action = np.array(row['actions'], dtype=np.float32, copy=True)
     if 'cartesian_action' in info:
         delta = info['cartesian_action'][:6]
@@ -126,9 +135,10 @@ def project_insertion_target(target, pregrasp):
 
 class YamInsertion(gym.Env):
     def __init__(self, *, device='cpu', headless=False, intervention=False, manual=False, fake=False,
-                 solver_profile='fast', impedance=False, reset_jitter=False, learned_gripper=False,
+                 solver_profile='fast', impedance=False, impedance_profile='original',
+                 reset_jitter=False, learned_gripper=False,
                  hd_wrist=False, wrist_resolution=None, limit_workspace=False, max_translation_mm_s=None, wrist_crop=1.,
-                 max_rotation_rad_s=None, firm_grip=None, near_start=False, diagnostics=Path('hil_serl_data/analysis/hil_yam')):
+                 max_rotation_rad_s=None, firm_grip=None, near_start=False, policy_hz=30, diagnostics=Path('hil_serl_data/analysis/hil_yam')):
         self.action_space = gym.spaces.Box(-1., 1., shape=(7 if learned_gripper else 6,), dtype=np.float32)
         self.observation_space = gym.spaces.Dict({
             'state': gym.spaces.Box(-np.inf, np.inf, shape=(1, 20), dtype=np.float32),
@@ -143,7 +153,9 @@ class YamInsertion(gym.Env):
                 raise ValueError('TCP speed limits must be finite and positive')
         self.max_translation_mm_s = max_translation_mm_s
         self.max_rotation_rad_s = max_rotation_rad_s
-        self.control_wall_period = cfg.POLICY_PERIOD_S
+        self.policy_hz = policy_hz
+        self.policy_period_s = 1. / policy_hz
+        self.control_wall_period = self.policy_period_s
         self.learned_gripper = learned_gripper
         self.firm_grip = not (manual or learned_gripper) if firm_grip is None else firm_grip
         self.wrist_resolution = WRIST_RESOLUTIONS[wrist_resolution or ('hd' if hd_wrist else 'legacy')]
@@ -153,6 +165,7 @@ class YamInsertion(gym.Env):
         self.limit_workspace = limit_workspace
         self.solver_profile = solver_profile
         self.impedance = impedance
+        self.impedance_profile = impedance_profile
         self.reset_jitter = reset_jitter
         self.near_start = near_start
         if fake:
@@ -230,16 +243,20 @@ class YamInsertion(gym.Env):
         self.low = YamPickInsertEnv(self.scene, CLEARANCE_MM, control_period_s=1/servo_hz,
                                     max_episode_seconds=cfg.HIL_EPISODE_TIMEOUT_S,
                                     require_release=self.manual or self.learned_gripper,
-                                    success_depth_m=(cfg.HIL_SUCCESS_DEPTH_M if self.manual or self.learned_gripper
+                                    success_depth_m=(cfg.HIL_SUCCESS_DEPTH_M if self.policy_hz == 30
+                                                     and (self.manual or self.learned_gripper)
                                                      else cfg.HIL_FIXED_SUCCESS_DEPTH_M))
         self.low.lean_step = self.solver_profile == 'fast'
         self.low.hil_held_insertion = not self.low.require_release
+        self.low.release_use_tip = self.policy_hz == 10 and self.low.require_release
         self.low.enforce_contact_history = False
         self.low.enforce_radial_history = False
         if self.solver_profile == 'fast':
             # Estimate held-peg speed over one policy interval to suppress solver jitter.
             self.low.held_speed_window_steps = round(cfg.POLICY_PERIOD_S / self.low.physics_dt)
-        self.cartesian = CartesianYamEnv(self.low, impedance=self.impedance)
+        self.cartesian = CartesianYamEnv(self.low, impedance=self.impedance,
+                                        impedance_profile=self.impedance_profile,
+                                        policy_period_s=self.policy_period_s)
         self.warm_camera = True
 
     def _settle_pregrasp(self, joints, pose, *, reset_physics):
@@ -248,7 +265,9 @@ class YamInsertion(gym.Env):
 
         if reset_physics:
             self.sim.reset()
-            self.cartesian = type(self.cartesian)(self.low, impedance=self.impedance)
+            self.cartesian = type(self.cartesian)(self.low, impedance=self.impedance,
+                                                  impedance_profile=self.impedance_profile,
+                                                  policy_period_s=self.policy_period_s)
             self.warm_camera = True
 
         joint_defaults = tensor(self.scene.robot.articulation.data.default_joint_pos)
@@ -262,8 +281,13 @@ class YamInsertion(gym.Env):
         command = torch.zeros((1, 7), device=self.low.device)
         command[0, 6] = self.opening
         peg_start = self.raw['privileged']['peg_pose_base'][0, :3]
-        for _ in range(4):
-            self.raw, _, _, _, _ = self.cartesian.step(command)
+        policy_servo_steps = self.cartesian.servo_steps
+        self.cartesian.servo_steps = round(cfg.POLICY_PERIOD_S / self.low.control_period)
+        try:
+            for _ in range(4):
+                self.raw, _, _, _, _ = self.cartesian.step(command)
+        finally:
+            self.cartesian.servo_steps = policy_servo_steps
         peg_now = self.raw['privileged']['peg_pose_base'][0, :3]
         return float((peg_now - peg_start).norm()) <= cfg.MAX_HOLD_SLIP_M
 
@@ -363,7 +387,7 @@ class YamInsertion(gym.Env):
             relative = encode_reference(anchor, issued, command[:, 6].cpu().numpy())
             command = command.new_tensor(bound_expert_reference(relative)[0])
         action = map_arm(command[0, :6].cpu().numpy(), self.max_translation_mm_s,
-                         self.max_rotation_rad_s, inverse=True).reshape(2, 3)
+                         self.max_rotation_rad_s, inverse=True, period_s=self.policy_period_s).reshape(2, 3)
         return (action / np.maximum(1., np.abs(action).max(axis=1, keepdims=True))).ravel()
 
     def step(self, action):
@@ -401,14 +425,30 @@ class YamInsertion(gym.Env):
                 if self.learned_gripper or self.manual:
                     requested = self.intervention.jaw
                     jaw = 0 if requested is None else (1 if requested else -1)
+        grasp_penalty = 0.
+        if self.learned_gripper and self.policy_hz == 10:
+            opening_m = float(self.raw['gripper_opening'][0, 0])
+            grasp_penalty = gripper_switch_penalty(opening_m, jaw)
+        premature_release = False
         if self.low.require_release and jaw:
             if jaw < 0:
                 self.low.release_eligible[0] = False
             elif self.opening == self.closed_opening:
                 geometry = self.insertion_geometry()
-                held = np.linalg.norm(self._peg_in_tcp() - self.grasp_offset) <= cfg.MAX_HOLD_SLIP_M
-                self.low.release_eligible[0] = (held and geometry['geometry_inside']
-                                                and geometry['depth'] >= cfg.HIL_SUCCESS_DEPTH_M)
+                slip = np.linalg.norm(self._peg_in_tcp() - self.grasp_offset)
+                slip_exceeded = slip > cfg.MAX_HOLD_SLIP_M
+                inside = self._release_inside(geometry)
+                self.low.release_eligible[0] = (inside
+                                                and geometry['depth'] >= self.low.success_depth_m
+                                                and (self.policy_hz == 10 or not slip_exceeded))
+                if self.policy_hz == 10:
+                    premature_release = not self.low.release_eligible[0]
+                    if slip_exceeded:
+                        print(f'[HIL] Warning: peg slip at opening {slip * 1000:.2f} mm '
+                              f'exceeds {cfg.MAX_HOLD_SLIP_M * 1000:g} mm', flush=True)
+                    print(f"[HIL] Open: depth {geometry['depth'] * 1000:.2f} mm, "
+                          f"tip_inside={inside}, slip {slip * 1000:.2f} mm, "
+                          f"eligible={bool(self.low.release_eligible[0])}", flush=True)
         if jaw:
             self.opening = cfg.GRASP_OPENING_M if jaw > 0 else self.closed_opening
         action, cartesian_action = self._cartesian_command(action, source)
@@ -434,14 +474,20 @@ class YamInsertion(gym.Env):
         finally:
             self.low.terminal_observer = None
         terminated, truncated = bool(terminated[0]), bool(truncated[0])
+        observation = (terminal if terminated or truncated
+                       else self._observation(self.low._observation_row(self.raw, 0)))
+        if premature_release:
+            terminated, truncated = True, False
         self.done = terminated or truncated
-        observation = terminal if self.done else self._observation(self.low._observation_row(self.raw, 0))
         fingers = self.raw['diagnostics']['joint_pos'][0, self.scene.robot.gripper_joint_indices]
-        info = dict(action_units=action_units(self.max_translation_mm_s, self.max_rotation_rad_s), success=bool(low_info['success'][0]), reason=low_info['reason'][0],
+        info = dict(action_units=action_units(self.max_translation_mm_s, self.max_rotation_rad_s,
+                                             policy_hz=self.policy_hz),
+                    success=bool(low_info['success'][0]), reason=low_info['reason'][0],
                     action_source=source, executed_action=action.copy(), cartesian_action=cartesian_action,
                     intervened=source in self.source_steps, clearance_mm=CLEARANCE_MM, grid_id=GRID_ID,
                     solver_profile=self.solver_profile, firm_grip=self.firm_grip,
                     arm_control='tcp_impedance' if self.impedance else 'position_ik',
+                    impedance_profile=self.impedance_profile if self.impedance else None,
                     reset_xy_offset_m=self.reset_xy_offset.tolist(),
                     workspace_limited=self.limit_workspace,
                     pregrasp_reset_retries=self.pregrasp_reset_retries,
@@ -453,17 +499,22 @@ class YamInsertion(gym.Env):
                     peg_speed_m_s=float(self.raw['privileged']['peg_linear_velocity'][0].norm()),
                     max_radial_violation_m=float(low_info['max_radial_violation_m'][0]),
                     max_bottom_penetration_m=float(low_info['max_bottom_penetration_m'][0]))
+        if premature_release:
+            info.update(success=False, reason='premature_release')
         if self.learned_gripper:
             info['executed_action'] = np.append(action, np.float32(jaw))
-            info['grasp_penalty'] = 0.
+            info['grasp_penalty'] = grasp_penalty
         if self.low.require_release:
             info['release_eligible'] = bool(self.low.release_eligible[0])
-        else:
+        if not self.low.require_release or self.policy_hz == 10:
             geometry = self.insertion_geometry()
             from env_task import held_hil_inside
             top_z = self.scene.workpiece_positions[0][2] + cfg.WORKPIECE_HEIGHT_M
             info['success_depth_mm'] = 1000. * self.low.success_depth_m
             info['tip_depth_mm'] = 1000. * geometry['depth']
+            if self.low.require_release:
+                info['release_inside'] = self._release_inside(geometry)
+                info['release_settle_s'] = float(self.low.settle_seconds[0])
             info['held_inside'] = held_hil_inside(geometry, self.scene.hole_radius_m, top_z)
             info['inserted_depth_mm'] = info['tip_depth_mm'] if info['held_inside'] else 0.
             info['peg_slip_mm'] = float(1000. * np.linalg.norm(self._peg_in_tcp() - self.grasp_offset))
@@ -473,11 +524,12 @@ class YamInsertion(gym.Env):
             info['intervene_action'] = info['executed_action'].copy()
         if self.done:
             info['device_intervention_steps'] = dict(self.source_steps)
-        return observation, float(reward[0]), terminated, truncated, info
+        return observation, 0. if premature_release else float(reward[0]), terminated, truncated, info
 
     def _cartesian_command(self, action, source):
         normalized = np.clip(action, -1., 1.).astype(np.float32)
-        delta = map_arm(normalized, self.max_translation_mm_s, self.max_rotation_rad_s)
+        delta = map_arm(normalized, self.max_translation_mm_s, self.max_rotation_rad_s,
+                        period_s=self.policy_period_s)
         return normalized, np.r_[delta, self.opening].astype(np.float32)
 
     def _peg_in_tcp(self):
@@ -486,6 +538,13 @@ class YamInsertion(gym.Env):
         tcp = self.raw['ee_pose_base'][0].cpu().numpy()
         peg = self.raw['privileged']['peg_pose_base'][0, :3].cpu().numpy()
         return Rotation.from_quat(tcp[3:]).inv().apply(peg - tcp[:3])
+
+    def _release_inside(self, geometry):
+        from env_task import tip_inside_hole
+
+        if self.low.release_use_tip:
+            return tip_inside_hole(geometry, self.scene.workpiece_positions[0], self.scene.hole_radius_m)
+        return bool(geometry['geometry_inside'])
 
     def insertion_geometry(self):
         from scipy.spatial.transform import Rotation

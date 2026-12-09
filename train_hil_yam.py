@@ -15,7 +15,7 @@ import gymnasium as gym
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from hil_yam_env import action_units, ram_transition, WRIST_RESOLUTIONS, YamInsertion
+from hil_yam_env import action_units, gripper_switch_penalty, ram_transition, WRIST_RESOLUTIONS, YamInsertion
 from collect_hil_yam import CollectionPanel
 
 
@@ -141,8 +141,8 @@ class ActorLog(gym.Wrapper):
                 info.update(success=True, reason='operator_success', intervened=True)
                 info['intervene_action'] = info['executed_action'].copy()
             elif self.panel.reset_requested and not (terminated or truncated):
-                truncated = True
-                info['reason'] = 'operator_reset'
+                reward, terminated = 0., True
+                info.update(success=False, reason='operator_reset')
             rotation = info['executed_action'][3:6]
             source = info['action_source']
             label = 'Policy | 7/1 roll, T/Y pitch, G/H yaw'
@@ -189,12 +189,20 @@ def main():
                         help='Limit TCP position and rotation around each pregrasp pose')
     parser.add_argument('--hil-solver-profile', choices=('fast', 'reference'), default='fast')
     parser.add_argument('--hil-impedance', action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument('--hil-impedance-profile', choices=('original', 'usb'), default='original')
     parser.add_argument('--hil-reset-jitter', action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument('--hil-learned-gripper', action='store_true')
     parser.add_argument('--hil-port', type=int, default=5588,
                         help='Trainer request port; the next port is used for broadcasts')
     parser.add_argument('--hil-headless', action='store_true')
     parser.add_argument('--hil-no-intervention', action='store_true')
+    parser.add_argument('--hil-evaluation-actor', action='store_true',
+                        help='Receive live weights and report metrics without uploading transitions')
+    parser.add_argument('--hil-replay-capacity', type=int, default=20000,
+                        help='Replay storage slots per buffer (two slots per transition)')
+    parser.add_argument('--hil-discount', type=float, default=None, help='Override the SAC discount factor')
+    parser.add_argument('--hil-bc-steps', type=int, default=0,
+                        help='Supervised actor updates on --demo_path before starting SAC')
     parser.add_argument('--hil-no-wrist-monitor', action='store_true')
     parser.add_argument('--hil-hd-wrist', action='store_true')
     parser.add_argument('--hil-wrist-resolution', choices=WRIST_RESOLUTIONS,
@@ -217,6 +225,10 @@ def main():
                         help='Scale keyboard and Xbox Z movement during interactive training')
     parser.add_argument('--hil-max-translation-mm-s', type=float, help='Optional TCP translation speed limit (mm/s of simulation time)')
     parser.add_argument('--hil-max-rotation-rad-s', type=float, help='Optional TCP angular speed limit (rad/s of simulation time)')
+    parser.add_argument('--hil-eval-sample-actions', action=argparse.BooleanOptionalAction, default=True,
+                        help='Sample SAC actions during fixed checkpoint evaluation (default)')
+    parser.add_argument('--hil-policy-hz', type=int, choices=(10, 30), default=30,
+                        help='Simulated policy rate for training and evaluation')
     parser.add_argument('--hil-control-hz', type=float, default=15.,
                         help='Maximum wall-clock control steps per second during interactive training')
     parser.add_argument('--hil-max-steps', type=int)
@@ -227,6 +239,15 @@ def main():
     parser.add_argument('--hil-batch-size', type=int, help='Total batch size, split evenly between online and demo replay')
     parser.add_argument('--hil-output', type=Path, default=Path('hil_serl_data/runs/default/actor'))
     args, trainer_args = parser.parse_known_args()
+    if args.hil_bc_steps < 0 or (args.hil_bc_steps and
+                                ('--learner' not in trainer_args or args.hil_learned_gripper)):
+        parser.error('--hil-bc-steps requires the fixed-gripper learner and a nonnegative count')
+    if args.hil_evaluation_actor and ('--actor' not in trainer_args or args.hil_eval_checkpoint):
+        parser.error('--hil-evaluation-actor requires a live --actor')
+    if args.hil_replay_capacity < 2:
+        parser.error('--hil-replay-capacity must be at least 2')
+    if args.hil_discount is not None and not 0 < args.hil_discount <= 1:
+        parser.error('--hil-discount must be in (0, 1]')
     if not 0. < args.hil_wrist_crop <= 1.:
         parser.error('--hil-wrist-crop must be in (0, 1]')
     if args.hil_eval_approach_q and not args.hil_eval_checkpoint:
@@ -282,7 +303,8 @@ def main():
     class YamTrainingConfig(DefaultTrainingConfig):
         setup_mode = 'single-arm-learned-gripper' if args.hil_learned_gripper else 'single-arm-fixed-gripper'
         image_keys = ['wrist']
-        replay_buffer_capacity = 20000
+        replay_buffer_capacity = args.hil_replay_capacity
+        discount = DefaultTrainingConfig.discount if args.hil_discount is None else args.hil_discount
         buffer_period = 1000
         checkpoint_period = args.hil_checkpoint_period or 5000
         max_steps = args.hil_max_steps or DefaultTrainingConfig.max_steps
@@ -299,7 +321,8 @@ def main():
             if args.hil_eval_checkpoint and train_rlpd.FLAGS.checkpoint_path:
                 raise ValueError('Use only --hil-eval-checkpoint for deterministic evaluation')
             learner_metrics = metrics_path()
-            intervention = not (args.hil_no_intervention or evaluation or args.hil_headless)
+            intervention = not (args.hil_no_intervention or args.hil_evaluation_actor
+                                or evaluation or args.hil_headless)
             actor_output.mkdir(parents=True, exist_ok=True)
             try:
                 stream = (actor_output / 'actions.jsonl').open('x', encoding='utf-8')
@@ -318,6 +341,7 @@ def main():
             env = YamInsertion(device=args.hil_device, headless=args.hil_headless, intervention=intervention,
                                limit_workspace=args.hil_workspace, firm_grip=args.hil_firm_grip,
                                solver_profile=args.hil_solver_profile, impedance=args.hil_impedance,
+                               impedance_profile=args.hil_impedance_profile,
                                reset_jitter=args.hil_reset_jitter,
                                near_start=args.hil_near_start or args.hil_eval_near_start,
                                learned_gripper=args.hil_learned_gripper,
@@ -326,12 +350,15 @@ def main():
                                hd_wrist=args.hil_hd_wrist,
                                wrist_resolution=args.hil_wrist_resolution or ('hd' if args.hil_hd_wrist else '720p'),
                                wrist_crop=args.hil_wrist_crop,
+                               policy_hz=args.hil_policy_hz,
                                diagnostics=actor_output / 'reset_diagnostics')
             resources.append(env.close)
             if intervention:
                 env.human_speed = args.hil_human_speed
                 env.control_wall_period = 1. / args.hil_control_hz
-            panel = CollectionPanel(title='YAM Training Controls') if intervention else None
+            panel = (CollectionPanel(title='YAM Training Controls',
+                                     allow_manual_success=not (args.hil_policy_hz == 10 and args.hil_learned_gripper))
+                     if intervention else None)
             monitor = None if args.hil_headless or args.hil_no_wrist_monitor else WristMonitor(learner_metrics)
             actor_log = ActorLog(env, stream, evaluation=evaluation, panel=panel, monitor=monitor)
             return actor_log
@@ -364,12 +391,18 @@ def main():
 
     class IndependentTransitionStore(MemoryEfficientReplayBufferDataStore):
         def insert(self, transition):
-            transition = ram_transition(transition, args.hil_max_translation_mm_s, args.hil_max_rotation_rad_s)
+            transition = ram_transition(transition, args.hil_max_translation_mm_s, args.hil_max_rotation_rad_s,
+                                        policy_hz=args.hil_policy_hz)
             expected = (7,) if args.hil_learned_gripper else (6,)
             if transition['actions'].shape != expected:
                 raise ValueError(f'Expected demonstration actions with shape {expected}; check --hil-learned-gripper')
-            if args.hil_learned_gripper and 'grasp_penalty' not in transition:
-                transition = dict(transition, grasp_penalty=0.)
+            if args.hil_learned_gripper:
+                if args.hil_policy_hz == 10:
+                    opening_m = transition['observations']['state'][0, -1]
+                    penalty = gripper_switch_penalty(opening_m, transition['actions'][-1])
+                    transition = dict(transition, grasp_penalty=penalty)
+                elif 'grasp_penalty' not in transition:
+                    transition = dict(transition, grasp_penalty=0.)
             # Intervention samples and timeouts can interrupt image continuity.
             # Store both images without changing the terminal flag or bootstrap mask.
             with self._lock:
@@ -408,9 +441,11 @@ def main():
         insert = data_store.insert
 
         def insert_executed_action(transition):
-            transition['action_units'] = action_units(args.hil_max_translation_mm_s, args.hil_max_rotation_rad_s)
+            transition['action_units'] = action_units(args.hil_max_translation_mm_s, args.hil_max_rotation_rad_s,
+                                                      policy_hz=args.hil_policy_hz)
             transition['actions'] = actor_log.last_executed_action.copy()
-            return insert(transition)
+            if not args.hil_evaluation_actor:
+                return insert(transition)
 
         data_store.insert = insert_executed_action
         return upstream_actor(agent, data_store, intvn_data_store, env, sampling_rng)
@@ -462,7 +497,7 @@ def main():
                 for tick in range(1, 10001):
                     rng, key = jax.random.split(rng)
                     action = np.asarray(jax.device_get(agent.sample_actions(
-                        observations=jax.device_put(obs), argmax=True, seed=key)))
+                        observations=jax.device_put(obs), argmax=not args.hil_eval_sample_actions, seed=key)))
                     if args.hil_eval_open_only:
                         action = np.zeros_like(action)
                         action[6] = 1.
@@ -508,28 +543,52 @@ def main():
         print(f'Evaluation totals over {trials} trials: {totals}', flush=True)
 
     def learner(rng, agent, replay_buffer, demo_buffer, wandb_logger=None):
-        from hil_yam_wandb import EpisodeCharts, record_gradient_norms
+        from hil_yam_wandb import EpisodeCharts, actor_mse_samples, record_gradient_norms
         from serl_launcher.common.common import JaxRLTrainState
+
+        if args.hil_bc_steps and not train_rlpd.checkpoints.latest_checkpoint(
+                str(Path(train_rlpd.FLAGS.checkpoint_path).resolve())):
+            from hil_bc_warmstart import pretrain_actor
+            demonstrations = []
+            for demo_path in train_rlpd.FLAGS.demo_path:
+                with open(demo_path, 'rb') as stream:
+                    demonstrations.extend(
+                        ram_transition(row, args.hil_max_translation_mm_s, args.hil_max_rotation_rad_s,
+                                       policy_hz=args.hil_policy_hz)
+                        for row in pickle.load(stream))
+            agent = pretrain_actor(agent, demonstrations, args.hil_bc_steps,
+                                   train_rlpd.FLAGS.seed, wandb_logger)
 
         path = metrics_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         metrics = {}
         lock = Lock()
         episodes = EpisodeCharts()
+        mse_samples = {}
         for replay_dir in args.hil_replay_from:
             for folder, store in (('buffer', replay_buffer), ('demo_buffer', demo_buffer)):
                 files = (replay_dir / folder).glob('transitions_*.pkl')
                 count = 0
+                rows_for_mse = []
                 for file in sorted(files, key=lambda p: int(p.stem.rsplit('_', 1)[1])):
                     with file.open('rb') as stream:
                         rows = pickle.load(stream)
                     for row in rows:
                         store.insert(row)
                     count += len(rows)
+                    if folder == 'buffer' and wandb_logger is not None:
+                        rows_for_mse.extend(rows)
                 print(f'[HIL] Restored {count} transitions from {replay_dir / folder}', flush=True)
+                if rows_for_mse:
+                    try:
+                        for name, rows in actor_mse_samples(replay_dir, rows_for_mse).items():
+                            mse_samples.setdefault(name, []).extend(rows)
+                    except ValueError as exc:
+                        print(f'[HIL] Skipping W&B action MSE for this replay: {exc}', flush=True)
 
         if wandb_logger is not None:
             run = wandb_logger.run
+            run.config.update({'gamma': train_rlpd.config.discount})
             run.define_metric('learner_step', hidden=True)
             run.define_metric('episode_charts/index', hidden=True)
             run.define_metric('episode_charts/*', step_metric='episode_charts/index')
@@ -570,9 +629,35 @@ def main():
         logger = MetricsLogger()
         logger.log({}, step=0)
         original = record_gradient_norms(JaxRLTrainState) if wandb_logger is not None else None
+        agent_type = type(agent)
+        original_update = agent_type.update
+        if mse_samples:
+            jax = train_rlpd.jax
+            batches = {
+                name: (jax.tree_util.tree_map(lambda *parts: np.stack(parts),
+                                             *(row['observations'] for row in rows)),
+                       np.stack([row['actions'][:6] for row in rows]))
+                for name, rows in mse_samples.items()
+            }
+            actor_updates = 0
+
+            def update_with_mse(model, batch, *values, **kwargs):
+                nonlocal actor_updates
+                updated, info = original_update(model, batch, *values, **kwargs)
+                if 'actor_loss' in info.get('actor', {}):
+                    if actor_updates % 100 == 0:
+                        for name, (obs, actions) in batches.items():
+                            predicted = updated.sample_actions(obs, argmax=True)
+                            info['actor'][name] = float(np.mean((np.asarray(predicted)[..., :6] - actions) ** 2))
+                    actor_updates += 1
+                return updated, info
+
+            agent_type.update = update_with_mse
         try:
             return upstream_learner(rng, agent, replay_buffer, demo_buffer, wandb_logger=logger)
         finally:
+            if mse_samples:
+                agent_type.update = original_update
             if original is not None:
                 JaxRLTrainState.apply_loss_fns = original
 

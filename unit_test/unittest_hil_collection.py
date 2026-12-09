@@ -25,6 +25,7 @@ class CollectionTests(unittest.TestCase):
 
     def test_pause_retry_and_save_two_successful_episodes_in_one_session(self):
         env = Mock()
+        env.action_space.shape = (6,)
         env.launcher.app.is_running.return_value = True
         env.closed_opening = .007
         panel = SimpleNamespace(status=SimpleNamespace(text=''), paused=True, reset_requested=False)

@@ -47,6 +47,10 @@ def held_hil_inside(metric, hole_radius, hole_top_z):
         and metric['tip'][2] + cfg.PEG_LENGTH_M * metric['axis'][2] >= hole_top_z)
 
 
+def tip_inside_hole(metric, hole_top, hole_radius):
+    return bool(np.linalg.norm(metric['tip'][:2] - hole_top[:2]) <= hole_radius)
+
+
 def release_ready(opened, tip_z, peg_speed, geometry_inside, insertion_depth, *, success_depth_m=None):
     table_top = cfg.TABLE_POSITION_M[2] + cfg.TABLE_SIZE_M[2] / 2
     depth_threshold = cfg.INSERTION_SUCCESS_DEPTH_M if success_depth_m is None else success_depth_m

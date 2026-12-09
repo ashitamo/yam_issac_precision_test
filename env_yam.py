@@ -11,7 +11,7 @@ import torch
 import trimesh
 from scipy.spatial.transform import Rotation
 import env_config as cfg
-from env_task import peg_geometry, release_ready, contact_gate_pass, geometry_diagnostic_thresholds
+from env_task import peg_geometry, release_ready, contact_gate_pass, geometry_diagnostic_thresholds, tip_inside_hole
 
 
 def tensor(value):
@@ -289,6 +289,7 @@ class YamPickInsertEnv:
             raise ValueError('Episode timeout must be positive')
         self.max_episode_seconds = max_episode_seconds
         self.require_release = require_release
+        self.release_use_tip = False
         self.release_eligible = np.ones(self.num_envs, dtype=bool)
         self.success_depth_m = success_depth_m
         self.peg_diameter = (cfg.HOLE_DIAMETER_MM - 2 * clearance_mm) / 1000
@@ -442,8 +443,10 @@ class YamPickInsertEnv:
                     max(0., metric['radial_envelope'] - self.scene.hole_radius_m))
                 self.max_bottom_penetration[index] = max(self.max_bottom_penetration[index], max(0., table_top - metric['lowest_z']))
             if self.require_release:
+                inside = (tip_inside_hole(metric, top, self.scene.hole_radius_m)
+                          if self.release_use_tip else metric['geometry_inside'])
                 ready = self.release_eligible[index] and release_ready(opened[index], metric['tip'][2], speed[index],
-                    metric['geometry_inside'], metric['depth'], success_depth_m=self.success_depth_m)
+                    inside, metric['depth'], success_depth_m=self.success_depth_m)
                 hold_seconds = cfg.RELEASE_SETTLE_HOLD_S
             elif self.hil_held_insertion:
                 from env_task import held_hil_inside
@@ -581,16 +584,17 @@ def bound_expert_reference(action):
 class CartesianYamEnv:
     ACTION_SCHEMA = 'base_measured_delta_rotvec_absolute_opening_v1'
 
-    def __init__(self, low_level_env, *, controller=None, jacobian_provider=None, impedance=False):
+    def __init__(self, low_level_env, *, controller=None, jacobian_provider=None, impedance=False,
+                 policy_period_s=cfg.POLICY_PERIOD_S, impedance_profile='original'):
         self.env = low_level_env
         self.num_envs = low_level_env.num_envs
         self.device = low_level_env.device
-        self.period = cfg.POLICY_PERIOD_S
+        self.period = policy_period_s
         if not any(abs(low_level_env.control_period - 1 / hz) < 1e-12 for hz in (60, 120, 240)):
             raise ValueError('Servo rate must be 60, 120 or 240 Hz')
         self.servo_steps = round(self.period / low_level_env.control_period)
-        if self.servo_steps not in (2, 4, 8) or abs(self.servo_steps * low_level_env.control_period - self.period) > 1e-12:
-            raise ValueError('Expected 2, 4 or 8 servo steps per 30 Hz action')
+        if self.servo_steps < 1 or abs(self.servo_steps * low_level_env.control_period - self.period) > 1e-12:
+            raise ValueError('Policy period must contain a positive integer number of servo steps')
         self.impedance = impedance
         if impedance:
             from isaaclab.utils.math import compute_pose_error
@@ -605,6 +609,13 @@ class CartesianYamEnv:
             self.stiffness = zeros.new_tensor([450., 450., 1300., 14., 14., 10.])
             self.damping = zeros.new_tensor([22., 22., 34., .75, .75, .6])
             self.wrench_limit = zeros.new_tensor([6., 6., 12., 2., 2., 2.])
+            self.target_position_limit = np.full(3, .010)
+            self.position_error_limit = None
+            if impedance_profile == 'usb':
+                self.stiffness[:3] = 2000.
+                self.damping[:3] = 89.
+                self.position_error_limit = zeros.new_tensor([.003, .003, .0025])
+                self.target_position_limit[2] = .0025
         elif controller is None:
             from isaaclab.controllers import DifferentialIKController, DifferentialIKControllerCfg
             controller = DifferentialIKController(DifferentialIKControllerCfg(command_type='pose',
@@ -669,7 +680,7 @@ class CartesianYamEnv:
         if self.impedance:
             measured = obs['ee_pose_base'].detach().cpu().numpy()
             error = encode_reference(measured, target_array, actions[:, 6].cpu().numpy())
-            error[:, :3] = np.clip(error[:, :3], -.010, .010)
+            error[:, :3] = np.clip(error[:, :3], -self.target_position_limit, self.target_position_limit)
             rotation = error[:, 3:6]
             rotation *= np.minimum(1., .12 / np.maximum(np.linalg.norm(rotation, axis=1, keepdims=True), 1e-9))
             target_array = compose_target(measured, error)
@@ -694,6 +705,8 @@ class CartesianYamEnv:
                 pose = obs['ee_pose_base']
                 position, rotation = self.pose_error(pose[:, :3], xyzw_to_wxyz(pose[:, 3:]),
                                                      target[:, :3], xyzw_to_wxyz(target[:, 3:]))
+                if self.position_error_limit is not None:
+                    position = position.clamp(-self.position_error_limit, self.position_error_limit)
                 velocity = (jacobian @ obs['joint_velocity'].unsqueeze(-1)).squeeze(-1)
                 wrench = self.stiffness * torch.cat([position, rotation], dim=1) - self.damping * velocity
                 wrench = wrench.clamp(-self.wrench_limit, self.wrench_limit)

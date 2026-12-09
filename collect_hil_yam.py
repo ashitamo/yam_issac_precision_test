@@ -13,7 +13,7 @@ from hil_yam_env import WRIST_RESOLUTIONS, YamInsertion
 
 
 class CollectionPanel:
-    def __init__(self, *, title='YAM Demo Collection'):
+    def __init__(self, *, title='YAM Demo Collection', allow_manual_success=True):
         import omni.ui as ui
 
         self.paused = False
@@ -25,7 +25,8 @@ class CollectionPanel:
                 self.status = ui.Label('Preparing pregrasp...')
                 with ui.HStack(spacing=6):
                     ui.Button('Reset episode', clicked_fn=self.request_reset)
-                    ui.Button('Mark success', clicked_fn=self.request_success)
+                    if allow_manual_success:
+                        ui.Button('Mark success', clicked_fn=self.request_success)
                     self.pause = ui.Button('Pause', clicked_fn=self.toggle_pause)
 
     def request_reset(self):
@@ -78,8 +79,10 @@ def main():
     parser.add_argument('--seed', type=int, help='Seed for the randomized reset sequence')
     parser.add_argument('--impedance', action=argparse.BooleanOptionalAction, default=False,
                         help='Enable TCP impedance control (default: position IK)')
+    parser.add_argument('--impedance-profile', choices=('original', 'usb'), default='original')
     parser.add_argument('--human', action='store_true', help='Use Xbox or keyboard in the simulator window')
     parser.add_argument('--fixed-gripper', action='store_true', help='Collect six arm actions with the peg held closed')
+    parser.add_argument('--policy-hz', type=int, choices=(10, 30), default=30)
     parser.add_argument('--near-start', action='store_true', help='Start the peg tip near the hole')
     args = parser.parse_args()
     if args.episodes < 1 or args.output.exists():
@@ -91,8 +94,13 @@ def main():
             parser.error('TCP speed limits must be finite and positive')
     print(f'[HIL] Demo file: {args.output.resolve()}', flush=True)
     print(f'[HIL] Arm control: {"TCP impedance" if args.impedance else "position IK"}', flush=True)
+    release_10hz = args.policy_hz == 10 and not args.fixed_gripper
+    if release_10hz and not args.human:
+        parser.error('10 Hz release demonstrations require --human')
     env = YamInsertion(device=args.device, headless=not args.human, intervention=args.human, manual=args.human and not args.fixed_gripper, near_start=args.near_start,
+                       policy_hz=args.policy_hz, learned_gripper=release_10hz,
                        solver_profile=args.solver_profile, impedance=args.impedance, reset_jitter=args.reset_jitter,
+                       impedance_profile=args.impedance_profile,
                        limit_workspace=args.workspace, firm_grip=args.firm_grip,
                        max_rotation_rad_s=args.max_rotation_rad_s,
                        max_translation_mm_s=args.max_translation_mm_s,
@@ -101,7 +109,7 @@ def main():
                        wrist_crop=args.wrist_crop,
                        diagnostics=args.output.with_name(args.output.stem + '_diagnostics'))
     try:
-        panel = CollectionPanel() if args.human else None
+        panel = CollectionPanel(allow_manual_success=not release_10hz) if args.human else None
         collect(env, args, panel)
     finally:
         env.close()
@@ -110,7 +118,7 @@ def main():
 def collect(env, args, panel):
     transitions = []
     completed = 0
-    idle = np.zeros(6, dtype=np.float32)
+    idle = np.zeros(env.action_space.shape, dtype=np.float32)
     seed = getattr(args, 'seed', None)
     while completed < args.episodes and env.launcher.app.is_running():
         if panel is not None:
@@ -149,7 +157,7 @@ def collect(env, args, panel):
                 info.update(success=True, reason='operator_success')
             assert env.observation_space.contains(next_obs)
             action = info['executed_action']
-            if panel is not None and not getattr(args, 'fixed_gripper', False):
+            if panel is not None and not getattr(args, 'fixed_gripper', False) and action.shape == (6,):
                 jaw = 1. if info['cartesian_action'][6] > env.closed_opening + 1e-6 else -1.
                 action = np.append(action, np.float32(jaw))
             attempt.append(dict(observations=obs, next_observations=next_obs,
@@ -169,6 +177,11 @@ def collect(env, args, panel):
                 status = (f'Attempt failed: {info["reason"]}, '
                           f'radial violation {info["max_radial_violation_m"] * 1000:.3f} mm')
                 print(status, flush=True)
+                if 'release_inside' in info:
+                    print(f"[HIL] At end: eligible={info['release_eligible']}, "
+                          f"inside={info['release_inside']}, depth {info['tip_depth_mm']:.2f} mm, "
+                          f"peg speed {info['peg_speed_m_s'] * 1000:.2f} mm/s, "
+                          f"settled {info['release_settle_s']:.3f} s", flush=True)
                 if panel is None:
                     raise RuntimeError(status)
             if panel is not None and completed < args.episodes:

@@ -33,6 +33,20 @@ expert 舊 joint reference 可能超前實際手臂。`get_cartesian_actions()` 
 環境不自動 reset。policy window 中間終止時保留第一個 terminal snapshot；
 recorder 最後 transition 可短於 1/30 s，不能拿 reset 後狀態替代。
 
+## Cartesian 阻抗的平移誤差限幅
+
+原版 RAM insertion 的 XYZ 剛性都是 2000 N/m，阻尼都是 89 N·s/m。底層逐軸截斷「實際 TCP − 目標 TCP」，再用截斷後的誤差計算彈簧力。公開設定有各軸上下界，論文沒有交代這些數字的選參依據。 [HIL-SERL 附錄 D.2](https://hil-serl.github.io/static/hil-serl-paper.pdf#page=52) · [RAM 原始碼設定](https://github.com/rail-berkeley/hil-serl/blob/c32939bccb65f3b8c43a9f9add3d322d4ab0264a/examples/experiments/ram_insertion/config.py#L50-L69)
+
+若保留 YAM 剛性 \(450,450,1300\) N/m，可用「誤差上限 = 希望允許的彈簧力 ÷ 剛性」換算。下表假設兩套基座軸向一致。YAM 的目標限幅使用「目標 − 實際 TCP」，因此原版的正負界必須交換並反號，再乘上原版與 YAM 的剛性比。
+
+| 軸 | RAM 實際 − 目標（mm） | YAM 等彈簧力換算，目標 − 實際（mm） | 建議模擬起始值（mm） |
+|---|---:|---:|---:|
+| X | −2.00 ～ +7.50 | −33.33 ～ +8.89 | −10.00 ～ +8.89 |
+| Y | −1.60 ～ +1.60 | −7.11 ～ +7.11 | −7.11 ～ +7.11 |
+| Z | −5.00 ～ +5.50 | −8.46 ～ +7.69 | −8.46 ～ +7.69 |
+
+X 負方向若完全照換算，彈簧力可到 15 N，超過 YAM 的 X 軸總力限幅 6 N。建議維持現有 10 mm 的目標距離上限，對應 4.5 N 的彈簧項。Y、Z 的換算對應 3.2 N 和 11／10 N 的彈簧項。總力仍包含阻尼，並受 YAM 每軸力限幅約束。這組數值只對齊部分方向的彈簧力上限。剛性斜率、底層更新頻率與限幅執行位置仍有差異。建議值供模擬對照，目前程式的平移目標限幅是每軸 ±10 mm。
+
 ## 驗證範圍
 
 整併後重跑：`outputs/consolidated_cartesian_v1/cartesian_result.json`，原生
