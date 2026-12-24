@@ -41,10 +41,74 @@ class CollectionPanel:
         self.paused = not self.paused
         self.pause.text = 'Resume' if self.paused else 'Pause'
 
-    def wait_for_reset(self, env):
+    def wait_for_reset(self, env, on_idle=None):
         while not self.reset_requested and env.launcher.app.is_running():
             env.sim.render()
+            if on_idle is not None:
+                on_idle()
             time.sleep(.02)
+
+
+class CollectionWristMonitor:
+    def __init__(self, title='YAM Demo Wrist Camera'):
+        import cv2
+
+        self.cv2 = cv2
+        self.title = title
+        self.enabled = True
+        self.window_sized = False
+        self.cv2.namedWindow(self.title, self.cv2.WINDOW_NORMAL | self.cv2.WINDOW_KEEPRATIO)
+
+    def show(self, wrist_rgb, *, completed=0, target=0, reset_info=None, info=None, observation=None):
+        if not self.enabled:
+            return
+        cv2 = self.cv2
+        try:
+            visible = cv2.getWindowProperty(self.title, cv2.WND_PROP_VISIBLE)
+        except cv2.error:
+            visible = -1
+        if visible < 1:
+            self.enabled = False
+            return
+        if wrist_rgb is not None:
+            rgb = wrist_rgb if wrist_rgb.shape[1] >= 512 else cv2.resize(
+                wrist_rgb, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+            font_scale = max(.65, rgb.shape[1] / 960)
+            line_height = round(34 * font_scale)
+            lines = [f'Saved {completed}/{target}']
+            if reset_info:
+                hx, hy = (v * 1000. for v in reset_info.get('hole_xy_offset_m', (0., 0.)))
+                rx, ry = (v * 1000. for v in reset_info.get('reset_xy_offset_m', (0., 0.)))
+                lines.append(f'Hole offset (mm) X {hx:+.2f}  Y {hy:+.2f} | Peg offset X {rx:+.2f}  Y {ry:+.2f}')
+            if observation is not None and 'state' in observation:
+                x, y, z = observation['state'][0, 12:15] * 1000.
+                lines.append(f'TCP base (mm)  X {x:.2f}  Y {y:.2f}  Z {z:.2f}')
+            if info and 'tip_depth_mm' in info:
+                lines.append(
+                    f'Tip depth {info["tip_depth_mm"]:.1f}/{info.get("success_depth_mm", 5.0):g} mm | '
+                    f'In hole {"yes" if info.get("held_inside") else "no"} | '
+                    f'Slip {info.get("peg_slip_mm", 0.):.1f} mm')
+            frame = cv2.copyMakeBorder(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR),
+                                       0, 8 + len(lines) * line_height, 0, 0,
+                                       cv2.BORDER_CONSTANT, value=(22, 22, 22))
+            if not self.window_sized:
+                scale = min(1., 960 / frame.shape[1], 700 / frame.shape[0])
+                cv2.resizeWindow(self.title, round(scale * frame.shape[1]), round(scale * frame.shape[0]))
+                self.window_sized = True
+            for i, line in enumerate(lines):
+                cv2.putText(frame, line, (12, rgb.shape[0] + round(.78 * line_height) + line_height * i),
+                            cv2.FONT_HERSHEY_SIMPLEX, font_scale,
+                            (80, 235, 255) if i == 0 else (240, 240, 240), 2, cv2.LINE_AA)
+            cv2.imshow(self.title, frame)
+        cv2.waitKey(1)
+
+    def close(self):
+        if self.enabled:
+            try:
+                self.cv2.destroyWindow(self.title)
+            except self.cv2.error:
+                pass
+            self.enabled = False
 
 
 def save_transitions(path, transitions):
@@ -67,6 +131,10 @@ def main():
     parser.add_argument('--device', default='cpu')
     parser.add_argument('--solver-profile', choices=('fast', 'reference'), default='fast')
     parser.add_argument('--reset-jitter', action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument('--reset-jitter-mm', type=float, default=None,
+                        help='Pregrasp peg/TCP XY randomization radius in mm (implies --reset-jitter if > 0)')
+    parser.add_argument('--hole-jitter-mm', type=float, default=0.,
+                        help='Workpiece/hole XY randomization radius in mm around nominal r08_c08')
     parser.add_argument('--firm-grip', action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument('--workspace', action=argparse.BooleanOptionalAction, default=True,
                         help='Use the same TCP workspace limits as the training actor')
@@ -74,6 +142,8 @@ def main():
     parser.add_argument('--wrist-resolution', choices=WRIST_RESOLUTIONS,
                         help='Wrist render resolution (legacy, hd, or 720p)')
     parser.add_argument('--wrist-crop', type=float, default=1., help='Fraction of the centered square wrist image')
+    parser.add_argument('--no-wrist-monitor', action='store_true',
+                        help='Disable the live CV2 wrist camera window during human collection')
     parser.add_argument('--max-translation-mm-s', type=float, help='Optional TCP translation speed limit (mm/s of simulation time)')
     parser.add_argument('--max-rotation-rad-s', type=float, help='Optional TCP angular speed limit (rad/s of simulation time)')
     parser.add_argument('--seed', type=int, help='Seed for the randomized reset sequence')
@@ -92,6 +162,10 @@ def main():
     for limit in (args.max_translation_mm_s, args.max_rotation_rad_s):
         if limit is not None and (not np.isfinite(limit) or limit <= 0):
             parser.error('TCP speed limits must be finite and positive')
+    if args.reset_jitter_mm is not None and (not np.isfinite(args.reset_jitter_mm) or args.reset_jitter_mm < 0.):
+        parser.error('--reset-jitter-mm must be finite and nonnegative')
+    if not np.isfinite(args.hole_jitter_mm) or args.hole_jitter_mm < 0.:
+        parser.error('--hole-jitter-mm must be finite and nonnegative')
     print(f'[HIL] Demo file: {args.output.resolve()}', flush=True)
     print(f'[HIL] Arm control: {"TCP impedance" if args.impedance else "position IK"}', flush=True)
     release_10hz = args.policy_hz == 10 and not args.fixed_gripper
@@ -99,7 +173,9 @@ def main():
         parser.error('10 Hz release demonstrations require --human')
     env = YamInsertion(device=args.device, headless=not args.human, intervention=args.human, manual=args.human and not args.fixed_gripper, near_start=args.near_start,
                        policy_hz=args.policy_hz, learned_gripper=release_10hz,
-                       solver_profile=args.solver_profile, impedance=args.impedance, reset_jitter=args.reset_jitter,
+                       solver_profile=args.solver_profile, impedance=args.impedance,
+                       reset_jitter=args.reset_jitter, reset_jitter_mm=args.reset_jitter_mm,
+                       hole_jitter_mm=args.hole_jitter_mm,
                        impedance_profile=args.impedance_profile,
                        limit_workspace=args.workspace, firm_grip=args.firm_grip,
                        max_rotation_rad_s=args.max_rotation_rad_s,
@@ -108,14 +184,17 @@ def main():
                        wrist_resolution=args.wrist_resolution,
                        wrist_crop=args.wrist_crop,
                        diagnostics=args.output.with_name(args.output.stem + '_diagnostics'))
+    monitor = CollectionWristMonitor() if (args.human and not args.no_wrist_monitor) else None
     try:
         panel = CollectionPanel(allow_manual_success=not release_10hz) if args.human else None
-        collect(env, args, panel)
+        collect(env, args, panel, monitor=monitor)
     finally:
+        if monitor is not None:
+            monitor.close()
         env.close()
 
 
-def collect(env, args, panel):
+def collect(env, args, panel, monitor=None):
     transitions = []
     completed = 0
     idle = np.zeros(env.action_space.shape, dtype=np.float32)
@@ -131,7 +210,13 @@ def collect(env, args, panel):
         if 'reset_xy_offset_m' in reset_info:
             x, y = (value * 1000. for value in reset_info['reset_xy_offset_m'])
             print(f'[HIL] Pregrasp offset: X {x:+.2f} mm, Y {y:+.2f} mm', flush=True)
+        if 'hole_xy_offset_m' in reset_info and any(reset_info['hole_xy_offset_m']):
+            hx, hy = (value * 1000. for value in reset_info['hole_xy_offset_m'])
+            print(f'[HIL] Hole offset: X {hx:+.2f} mm, Y {hy:+.2f} mm', flush=True)
         print(f'[HIL] Pregrasp reset ready in {time.perf_counter() - started:.2f} s', flush=True)
+        if monitor is not None:
+            monitor.show(getattr(env, 'wrist_display_rgb', None), completed=completed,
+                         target=args.episodes, reset_info=reset_info, observation=obs)
         if panel is not None:
             panel.status.text = f'Saved {completed}/{args.episodes} | {cfg.HIL_EPISODE_TIMEOUT_S:g} s per episode'
             if getattr(args, 'fixed_gripper', False):
@@ -144,6 +229,8 @@ def collect(env, args, panel):
                 break
             if panel is not None and panel.paused and not panel.success_requested:
                 env.sim.render()
+                if monitor is not None:
+                    monitor.show(None)
                 time.sleep(.02)
                 continue
             if panel is not None:
@@ -164,6 +251,9 @@ def collect(env, args, panel):
                                 actions=action, rewards=reward, masks=1.0 - terminated,
                                 dones=terminated, infos=info))
             obs = next_obs
+            if monitor is not None:
+                monitor.show(getattr(env, 'wrist_display_rgb', None), completed=completed,
+                             target=args.episodes, reset_info=reset_info, info=info, observation=obs)
             if not (terminated or truncated):
                 continue
             if info['success']:
@@ -186,7 +276,10 @@ def collect(env, args, panel):
                     raise RuntimeError(status)
             if panel is not None and completed < args.episodes:
                 panel.status.text = f'{status} Click Reset episode.'
-                panel.wait_for_reset(env)
+                if monitor is not None:
+                    panel.wait_for_reset(env, on_idle=lambda: monitor.show(None))
+                else:
+                    panel.wait_for_reset(env)
             break
     if panel is None and completed == args.episodes:
         args.output.parent.mkdir(parents=True, exist_ok=True)

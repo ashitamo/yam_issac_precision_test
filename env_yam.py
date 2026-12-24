@@ -105,7 +105,7 @@ class ParallelYamScene:
     """
 
     def __init__(self, sim, num_envs=4, clearance_mm=0.5, workpiece_positions=None, *,
-                 highlight_hole=False, firm_grip=False):
+                 highlight_hole=False, firm_grip=False, movable_workpiece=False):
         # Simulator imports stay lazy so contracts and CPU tests need no Kit app.
         from pxr import Gf, UsdGeom, UsdPhysics
         import isaaclab.sim as sim_utils
@@ -170,6 +170,11 @@ class ParallelYamScene:
         else:
             mesh.CreateDisplayColorAttr([Gf.Vec3f(*cfg.WORKPIECE_COLOR)])
         mesh.AddTranslateOp().Set(Gf.Vec3d(*self.workpiece_positions[0]))
+        if movable_workpiece:
+            mesh.AddOrientOp().Set(Gf.Quatf(1.0, 0.0, 0.0, 0.0))
+            sim_utils.define_rigid_body_properties(
+                source + "/Workpiece",
+                sim_utils.RigidBodyPropertiesCfg(kinematic_enabled=True, disable_gravity=True))
         UsdPhysics.CollisionAPI.Apply(mesh.GetPrim())
         UsdPhysics.MeshCollisionAPI.Apply(mesh.GetPrim()).CreateApproximationAttr("none")
         sim_utils.define_collision_properties(source + "/Workpiece",
@@ -210,8 +215,33 @@ class ParallelYamScene:
         self.peg = RigidObject(RigidObjectCfg(
             prim_path=regex + "/Peg", spawn=None,
             init_state=RigidObjectCfg.InitialStateCfg(pos=cfg.PEG_POSITION_M)))
+        self.workpiece = (RigidObject(RigidObjectCfg(
+            prim_path=regex + "/Workpiece", spawn=None,
+            init_state=RigidObjectCfg.InitialStateCfg(pos=tuple(self.workpiece_positions[0]))))
+            if movable_workpiece else None)
         self.num_envs = num_envs
         self.episode_count = torch.zeros(num_envs, device=sim.device, dtype=torch.long)
+
+    def set_workpiece_positions(self, positions, env_ids=None):
+        """Relocate kinematic workpieces between episodes."""
+        if self.workpiece is None:
+            raise RuntimeError("ParallelYamScene was created with static workpieces; pass movable_workpiece=True")
+        ids = torch.as_tensor(list(range(self.num_envs)) if env_ids is None else env_ids,
+                              device=self.sim.device, dtype=torch.long).flatten()
+        pos = np.asarray(positions, dtype=float)
+        if pos.shape != (ids.numel(), 3) or not np.isfinite(pos).all():
+            raise ValueError("positions must have shape (len(env_ids), 3) and be finite")
+        idx = ids.detach().cpu().numpy()
+        self.workpiece_positions[idx] = pos
+        self.heterogeneous_holes = not np.allclose(
+            self.workpiece_positions, self.workpiece_positions[:1], atol=1e-12, rtol=0)
+        defaults = tensor(self.workpiece.data.default_root_state)
+        defaults[ids, :3] = defaults.new_tensor(pos)
+        defaults[ids, 3:7] = defaults.new_tensor([1., 0., 0., 0.])
+        defaults[ids, 7:] = 0.
+        pose = defaults[ids, :7].clone()
+        pose[:, :3] += self.scene.env_origins[ids]
+        self.workpiece.write_root_pose_to_sim(root_pose=pose, env_ids=ids)
 
     def validate_workpiece_colliders(self):
         """Query actual PhysX surfaces, not merely authored USD transforms."""
@@ -254,6 +284,14 @@ class ParallelYamScene:
         self.peg.reset(env_ids=ids)
         self.peg.write_root_pose_to_sim(root_pose=state[:, :7], env_ids=ids)
         self.peg.write_root_velocity_to_sim(root_velocity=state[:, 7:], env_ids=ids)
+        if self.workpiece is not None:
+            wp_state = tensor(self.workpiece.data.default_root_state)[ids].clone()
+            wp_state[:, :3] = wp_state.new_tensor(
+                self.workpiece_positions[ids.detach().cpu().numpy()]) + self.scene.env_origins[ids]
+            wp_state[:, 3:7] = wp_state.new_tensor([1., 0., 0., 0.])
+            wp_state[:, 7:] = 0.
+            self.workpiece.reset(env_ids=ids)
+            self.workpiece.write_root_pose_to_sim(root_pose=wp_state[:, :7], env_ids=ids)
         self.episode_count[ids] += 1
 
     def step(self, render=False, profiler=None):
@@ -261,11 +299,15 @@ class ParallelYamScene:
         with profiler.section('scene.write') if profiler else nullcontext():
             self.robot.write_data_to_sim()
             self.peg.write_data_to_sim()
+            if self.workpiece is not None:
+                self.workpiece.write_data_to_sim()
         with profiler.section('scene.physics') if profiler else nullcontext():
             self.sim.step(render=render)
         with profiler.section('scene.update') if profiler else nullcontext():
             self.robot.update(self.sim.get_physics_dt())
             self.peg.update(self.sim.get_physics_dt())
+            if self.workpiece is not None:
+                self.workpiece.update(self.sim.get_physics_dt())
 
 
 # --- Joint-space environment and task lifecycle ---

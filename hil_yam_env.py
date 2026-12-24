@@ -93,7 +93,7 @@ def offset_pregrasp(joints, nominal_q, nominal_peg, tcp_offset, xy, z=0.):
         return np.r_[position - target, .1 * (orientation.inv() * rotation).as_rotvec()]
 
     lower, upper = ([float(j.find('limit').get(side)) for j in joints] for side in ('lower', 'upper'))
-    solved = least_squares(residual, nominal_q, bounds=(lower, upper), max_nfev=40)
+    solved = least_squares(residual, nominal_q, bounds=(lower, upper), max_nfev=60)
     if not solved.success or np.linalg.norm(solved.fun) > 1e-5:
         raise RuntimeError('Cannot solve randomized pregrasp TCP pose')
     position, rotation = arm_forward_kinematics(joints, solved.x, tcp_offset)
@@ -121,12 +121,12 @@ def couple_fingers(root):
 WRIST_RESOLUTIONS = {'legacy': (256, 144), 'hd': (640, 360), '720p': (1280, 720)}
 
 
-def project_insertion_target(target, pregrasp):
+def project_insertion_target(target, pregrasp, *, xy_limit_m=.025):
     from scipy.spatial.transform import Rotation
 
     bounded = target.copy()
     bounded[:, :3] = pregrasp[:, :3] + np.clip(
-        target[:, :3] - pregrasp[:, :3], [-.025, -.025, -.110], [.025, .025, .015])
+        target[:, :3] - pregrasp[:, :3], [-xy_limit_m, -xy_limit_m, -.110], [xy_limit_m, xy_limit_m, .015])
     reference = Rotation.from_quat(pregrasp[:, 3:])
     offset = (Rotation.from_quat(target[:, 3:]) * reference.inv()).as_rotvec()
     bounded[:, 3:] = (Rotation.from_rotvec(np.clip(offset, -.12, .12)) * reference).as_quat()
@@ -136,7 +136,7 @@ def project_insertion_target(target, pregrasp):
 class YamInsertion(gym.Env):
     def __init__(self, *, device='cpu', headless=False, intervention=False, manual=False, fake=False,
                  solver_profile='fast', impedance=False, impedance_profile='original',
-                 reset_jitter=False, learned_gripper=False,
+                 reset_jitter=False, reset_jitter_mm=None, hole_jitter_mm=0., learned_gripper=False,
                  hd_wrist=False, wrist_resolution=None, limit_workspace=False, max_translation_mm_s=None, wrist_crop=1.,
                  max_rotation_rad_s=None, firm_grip=None, near_start=False, policy_hz=30, diagnostics=Path('hil_serl_data/analysis/hil_yam')):
         self.action_space = gym.spaces.Box(-1., 1., shape=(7 if learned_gripper else 6,), dtype=np.float32)
@@ -166,7 +166,16 @@ class YamInsertion(gym.Env):
         self.solver_profile = solver_profile
         self.impedance = impedance
         self.impedance_profile = impedance_profile
-        self.reset_jitter = reset_jitter
+        if reset_jitter_mm is not None and (not np.isfinite(reset_jitter_mm) or reset_jitter_mm < 0.):
+            raise ValueError('reset_jitter_mm must be finite and nonnegative')
+        if not np.isfinite(hole_jitter_mm) or hole_jitter_mm < 0.:
+            raise ValueError('hole_jitter_mm must be finite and nonnegative')
+        self.reset_jitter_radius_m = (
+            float(reset_jitter_mm) / 1000. if reset_jitter_mm is not None
+            else (RESET_JITTER_RADIUS_M if reset_jitter else 0.))
+        self.reset_jitter = self.reset_jitter_radius_m > 0.
+        self.hole_jitter_radius_m = float(hole_jitter_mm) / 1000.
+        self.workspace_xy_limit_m = max(.025, self.reset_jitter_radius_m + self.hole_jitter_radius_m + .025)
         self.near_start = near_start
         if fake:
             return
@@ -209,6 +218,7 @@ class YamInsertion(gym.Env):
             raise ValueError(f'Unknown solver profile: {self.solver_profile}')
         self.sim = create_simulation(device)
         hole = np.asarray(get_grid_point(GRID_ID)['hole_position_m'])
+        self.nominal_hole = hole.copy()
         target = hole + np.array([0., 0., .065])
         self.sim.set_camera_view(target + np.array([.20, .22, .10]), target)
         light = sim_utils.DomeLightCfg(intensity=cfg.LIGHT_INTENSITY)
@@ -223,7 +233,8 @@ class YamInsertion(gym.Env):
         fill.func('/World/HoleFillLight', fill, translation=tuple(hole_mouth + fill_offset),
                   orientation=(w, x, y, z))
         self.scene = ParallelYamScene(self.sim, 1, CLEARANCE_MM, [hole], highlight_hole=True,
-                                      firm_grip=self.firm_grip)
+                                      firm_grip=self.firm_grip,
+                                      movable_workpiece=self.hole_jitter_radius_m > 0.)
         couple_fingers(self.scene.scene.env_prim_paths[0] + '/YAM')
         self.camera = WristCameraBatch([path + '/YAM/Geometry/world/base' for path in self.scene.scene.env_prim_paths],
                                        resolution=self.wrist_resolution, rgb_only=True)
@@ -295,18 +306,31 @@ class YamInsertion(gym.Env):
         super().reset(seed=seed)
 
         self.reset_xy_offset = np.zeros(2)
+        self.hole_xy_offset = np.zeros(2)
         self.pregrasp_reset_retries = 0
         joints = self.nominal_joints.copy()
         pose = self.nominal_peg
         robot = self.scene.robot
         z_offset = (options or {}).get('pregrasp_z_offset_m', -.0495 if self.near_start else 0.)
+        if self.hole_jitter_radius_m > 0.:
+            if options and 'hole_xy_offset_m' in options:
+                hxy = np.asarray(options['hole_xy_offset_m'], dtype=float)
+                if hxy.shape != (2,) or not np.isfinite(hxy).all() or np.linalg.norm(hxy) > self.hole_jitter_radius_m + 1e-8:
+                    raise ValueError('Recorded hole offset must be inside the hole jitter disk')
+                self.hole_xy_offset = hxy.copy()
+            else:
+                angle = self.np_random.uniform(0., 2. * np.pi)
+                radius = self.hole_jitter_radius_m * np.sqrt(self.np_random.random())
+                self.hole_xy_offset = radius * np.array([np.cos(angle), np.sin(angle)])
+            hole_pos = self.nominal_hole + np.array([self.hole_xy_offset[0], self.hole_xy_offset[1], 0.])
+            self.scene.set_workpiece_positions([hole_pos])
         if self.reset_jitter:
             angle = self.np_random.uniform(0., 2. * np.pi)
-            radius = RESET_JITTER_RADIUS_M * np.sqrt(self.np_random.random())
+            radius = self.reset_jitter_radius_m * np.sqrt(self.np_random.random())
             self.reset_xy_offset = radius * np.array([np.cos(angle), np.sin(angle)])
             if options and 'reset_xy_offset_m' in options:
                 xy = np.asarray(options['reset_xy_offset_m'], dtype=float)
-                if xy.shape != (2,) or not np.isfinite(xy).all() or np.linalg.norm(xy) > RESET_JITTER_RADIUS_M + 1e-8:
+                if xy.shape != (2,) or not np.isfinite(xy).all() or np.linalg.norm(xy) > self.reset_jitter_radius_m + 1e-8:
                     raise ValueError('Recorded reset offset must be inside the jitter disk')
                 self.reset_xy_offset = xy.copy()
         if self.reset_jitter or z_offset:
@@ -349,9 +373,14 @@ class YamInsertion(gym.Env):
         start_height_mm = float(self.insertion_geometry()['tip_offset_m'][2] * 1000)
         if self.near_start:
             print(f'[HIL] Reset peg tip: {start_height_mm:.2f} mm above hole', flush=True)
+        if self.hole_jitter_radius_m > 0.:
+            hx, hy = self.hole_xy_offset * 1000.
+            print(f'[HIL] Reset hole offset: X {hx:+.2f} mm, Y {hy:+.2f} mm', flush=True)
         return observation, dict(clearance_mm=CLEARANCE_MM, grid_id=GRID_ID, solver_profile=self.solver_profile,
                                  start_height_mm=start_height_mm,
                                  reset_xy_offset_m=self.reset_xy_offset.tolist(),
+                                 hole_xy_offset_m=self.hole_xy_offset.tolist(),
+                                 hole_position_m=self.scene.workpiece_positions[0].tolist(),
                                  pregrasp_reset_retries=self.pregrasp_reset_retries,
                                  physics_device=str(self.low.device))
 
@@ -464,7 +493,7 @@ class YamInsertion(gym.Env):
             self.expert.observe(dt, observation=obs)
 
         def project_target(target):
-            return project_insertion_target(target, self.workspace_reference)
+            return project_insertion_target(target, self.workspace_reference, xy_limit_m=self.workspace_xy_limit_m)
 
         self.low.terminal_observer = capture_terminal
         try:
@@ -489,6 +518,8 @@ class YamInsertion(gym.Env):
                     arm_control='tcp_impedance' if self.impedance else 'position_ik',
                     impedance_profile=self.impedance_profile if self.impedance else None,
                     reset_xy_offset_m=self.reset_xy_offset.tolist(),
+                    hole_xy_offset_m=self.hole_xy_offset.tolist(),
+                    hole_position_m=self.scene.workpiece_positions[0].tolist(),
                     workspace_limited=self.limit_workspace,
                     pregrasp_reset_retries=self.pregrasp_reset_retries,
                     wrist_render_size=list(self.wrist_resolution),
@@ -512,6 +543,7 @@ class YamInsertion(gym.Env):
             top_z = self.scene.workpiece_positions[0][2] + cfg.WORKPIECE_HEIGHT_M
             info['success_depth_mm'] = 1000. * self.low.success_depth_m
             info['tip_depth_mm'] = 1000. * geometry['depth']
+            info['tip_offset_mm'] = (geometry['tip_offset_m'] * 1000.).tolist()
             if self.low.require_release:
                 info['release_inside'] = self._release_inside(geometry)
                 info['release_settle_s'] = float(self.low.settle_seconds[0])

@@ -1,4 +1,4 @@
-﻿"""Training metrics and the curated YAM W&B workspace."""
+"""Training metrics and the curated YAM W&B workspace."""
 
 from collections import deque
 
@@ -71,20 +71,32 @@ class EpisodeCharts:
 
     def record(self, environment):
         episode = environment['episode']
-        steps = episode['intervention_steps']
+        steps = int(episode['intervention_steps'])
+        length = int(episode.get('l', 0))
         success = int(environment['success'])
+        intervention_rate = steps / length if length > 0 else 0.
         self.count += 1
         if environment['reason'] != 'operator_reset':
-            self.recent.append((success, steps))
+            self.recent.append((success, steps, length, intervention_rate))
         result = {
             'index': self.count,
             'return': float(episode['r']),
             'intervention_steps': steps,
+            'intervention_rate': float(intervention_rate),
         }
+        if length > 0:
+            result['cycle_time_steps'] = length
         if self.recent:
-            autonomous = [passed for passed, steps in self.recent if steps == 0]
-            result['success_rate_20'] = sum(passed for passed, _ in self.recent) / len(self.recent)
+            autonomous = [passed for passed, intv, _, _ in self.recent if intv == 0]
+            result['success_rate_20'] = sum(passed for passed, _, _, _ in self.recent) / len(self.recent)
             result['autonomous_count_20'] = len(autonomous)
+            result['intervention_rate_20'] = sum(rate for _, _, _, rate in self.recent) / len(self.recent)
+            lengths = [ep_len for _, _, ep_len, _ in self.recent if ep_len > 0]
+            if lengths:
+                result['cycle_time_steps_20'] = sum(lengths) / len(lengths)
+            succ_lengths = [ep_len for passed, _, ep_len, _ in self.recent if passed and ep_len > 0]
+            if succ_lengths:
+                result['cycle_time_success_20'] = sum(succ_lengths) / len(succ_lengths)
             if autonomous:
                 result['autonomous_success_rate_20'] = sum(autonomous) / len(autonomous)
         return result
@@ -104,6 +116,11 @@ def publish_workspace(entity, project):
                 LinePlot(title='Success rates (last 20 completed episodes)', x=episode,
                          y=['episode_charts/success_rate_20', 'episode_charts/autonomous_success_rate_20']),
                 LinePlot(title='Autonomous sample count', x=episode, y=['episode_charts/autonomous_count_20']),
+                LinePlot(title='Human intervention rate (last 20)', x=episode,
+                         y=['episode_charts/intervention_rate', 'episode_charts/intervention_rate_20']),
+                LinePlot(title='Cycle time in steps (last 20)', x=episode,
+                         y=['episode_charts/cycle_time_steps', 'episode_charts/cycle_time_steps_20',
+                            'episode_charts/cycle_time_success_20']),
                 LinePlot(title='Human intervention steps', x=episode, y=['episode_charts/intervention_steps']),
             ]),
             workspaces.Section(name='Learner', panels=[

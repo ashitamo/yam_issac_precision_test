@@ -1,6 +1,7 @@
 """Run the pinned upstream HIL-SERL trainer with the YAM experiment."""
 
 import argparse
+from collections import deque
 import json
 from pathlib import Path
 import pickle
@@ -27,6 +28,75 @@ def estimate_action_q(model, obs, action):
     return arm_q, None
 
 
+def estimate_action_q_with_uncertainty(model, obs, action):
+    qs = model.forward_critic(obs, action[:6], rng=None, train=False).reshape(-1)
+    arm_q = qs.mean()
+    uncertainty = abs(qs[0] - qs[1]) if qs.shape[0] >= 2 else arm_q * 0.
+    policy_std = None
+    if hasattr(model, 'forward_policy'):
+        dist = model.forward_policy(obs, rng=None, train=False)
+        if hasattr(dist, 'stddev'):
+            policy_std = dist.stddev().mean()
+    if action.shape[0] == 7:
+        jaw_q = model.forward_grasp_critic(obs, rng=None, train=False)
+        return arm_q, jaw_q[..., action[6].astype('int32') + 1].mean(), uncertainty, policy_std
+    return arm_q, None, uncertainty, policy_std
+
+
+HUD_COLORS_BGR = {
+    'green': (80, 230, 80),
+    'yellow': (40, 210, 255),
+    'red': (60, 60, 245),
+    'neutral': (200, 200, 200),
+}
+
+
+def summarize_critic_guidance(policy_q, policy_u, *, human_q=None, human_u=None, jaw_q=None, policy_std=None):
+    """Compute ΔQ = Q(s, a_human) - Q(s, a_policy), U = |Q1 - Q2|, Policy Std σ, and color-coded HUD status."""
+    policy_q = float(policy_q)
+    policy_u = float(policy_u)
+    result = dict(policy_q=policy_q, policy_u=policy_u)
+    if jaw_q is not None:
+        result['jaw_q'] = float(jaw_q)
+    if policy_std is not None:
+        result['policy_std'] = float(policy_std)
+    if human_q is not None:
+        human_q = float(human_q)
+        delta_q = human_q - policy_q
+        if delta_q > .03:
+            hint, status_label, status_level = 'Keep intervening', 'KEEP INTERVENING', 'red'
+        elif delta_q < -.02:
+            hint, status_label, status_level = 'Observe policy', 'OBSERVE POLICY', 'green'
+        else:
+            hint, status_label, status_level = 'Try hands-off', 'TRY HANDS-OFF', 'yellow'
+        result.update(human_q=human_q, delta_q=delta_q, hint=hint,
+                      status_label=status_label, status_level=status_level)
+        if human_u is not None:
+            result['human_u'] = float(human_u)
+        q_line = f'Pol Q {policy_q:+.3f} | Hum Q {human_q:+.3f} | dQ {delta_q:+.3f}'
+        u_line = f'U: pol {policy_u:.3f}'
+        if human_u is not None:
+            u_line += f' hum {float(human_u):.3f}'
+        if policy_std is not None:
+            u_line += f' | Std {float(policy_std):.3f}'
+        if jaw_q is not None:
+            u_line += f' | Jaw {float(jaw_q):+.2f}'
+    else:
+        if policy_u > .08:
+            status_label, status_level = 'HIGH UNCERTAINTY', 'red'
+        elif policy_u > .03:
+            status_label, status_level = 'WATCH CLOSELY', 'yellow'
+        else:
+            status_label, status_level = 'POLICY CONFIDENT', 'green'
+        result.update(status_label=status_label, status_level=status_level)
+        q_line = f'Pol Q {policy_q:+.3f}' + (f' | Jaw Q {float(jaw_q):+.3f}' if jaw_q is not None else '')
+        u_line = f'U |Q1-Q2|: {policy_u:.3f}' + (f' | Std {float(policy_std):.3f}' if policy_std is not None else '')
+    result['q_line'] = q_line
+    result['u_line'] = u_line
+    result['hud_lines'] = [status_label, q_line, u_line]
+    return result
+
+
 class WristMonitor:
     def __init__(self, path):
         import cv2
@@ -37,9 +107,44 @@ class WristMonitor:
         self.metrics = {}
         self.next_read = 0.
         self.enabled = True
-        self.live_q = ''
+        self.live_guidance = None
+        self.rolling_summary = ''
         self.window_sized = False
         self.cv2.namedWindow(self.title, self.cv2.WINDOW_NORMAL | self.cv2.WINDOW_KEEPRATIO)
+
+    def _draw_top_left_hud(self, frame, img_h, img_w, font_scale):
+        cv2 = self.cv2
+        guidance = self.live_guidance
+        if guidance is None:
+            level = 'neutral'
+            hud_lines = ['WAITING FOR CRITIC...', 'Pol Q --', 'U |Q1-Q2|: --']
+        else:
+            level = guidance['status_level']
+            hud_lines = guidance['hud_lines']
+        accent = HUD_COLORS_BGR.get(level, HUD_COLORS_BGR['neutral'])
+        header_scale = font_scale * 1.05
+        body_scale = font_scale * 0.85
+        pad_x, pad_y = 14, 10
+        row_h = round(32 * font_scale)
+        widths = [
+            cv2.getTextSize(line, cv2.FONT_HERSHEY_SIMPLEX, header_scale if i == 0 else body_scale, 2)[0][0]
+            for i, line in enumerate(hud_lines)
+        ]
+        box_w = min(img_w - 24, max(widths) + pad_x * 2 + 12)
+        box_h = min(img_h - 24, pad_y * 2 + row_h * len(hud_lines))
+        x0, y0 = 12, 12
+        x1, y1 = x0 + box_w, y0 + box_h
+        roi = frame[y0:y1, x0:x1]
+        bg = np.full_like(roi, (18, 18, 18))
+        cv2.addWeighted(bg, 0.74, roi, 0.26, 0, roi)
+        cv2.rectangle(frame, (x0, y0), (x1, y1), accent, 2, cv2.LINE_AA)
+        cv2.rectangle(frame, (x0, y0), (x0 + 6, y1), accent, -1)
+        for i, line in enumerate(hud_lines):
+            y = y0 + pad_y + round(0.76 * row_h) + i * row_h
+            scale = header_scale if i == 0 else body_scale
+            color = accent if i == 0 else (242, 242, 242)
+            cv2.putText(frame, line, (x0 + pad_x + 4, y), cv2.FONT_HERSHEY_SIMPLEX,
+                        scale, color, 2, cv2.LINE_AA)
 
     def show(self, wrist_rgb, counts, info=None, *, observation=None):
         if not self.enabled:
@@ -66,6 +171,7 @@ class WristMonitor:
             line_height = round(34 * font_scale)
             frame = cv2.copyMakeBorder(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), 0, 8 + 9 * line_height, 0, 0,
                                        cv2.BORDER_CONSTANT, value=(22, 22, 22))
+            self._draw_top_left_hud(frame, rgb.shape[0], rgb.shape[1], font_scale)
             if not self.window_sized:
                 scale = min(1., 960 / frame.shape[1], 700 / frame.shape[0])
                 cv2.resizeWindow(self.title, round(scale * frame.shape[1]), round(scale * frame.shape[0]))
@@ -81,9 +187,9 @@ class WristMonitor:
                 f"TCP base (mm)  X {x:.2f}  Y {y:.2f}  Z {z:.2f}",
                 f"TCP base (deg)  Rx {rx:+.1f}  Ry {ry:+.1f}  Rz {rz:+.1f}",
                 f'Success {counts["success"]}  Failed {counts["failed"]}  Reset {counts["reset"]}',
+                self.rolling_summary or 'Last 20 | Auto -- | Intv -- | Cycle --',
                 f'Buffer slots | online {metrics.get("online", "--")}  demo {metrics.get("demo", "--")}',
                 f'Learner step {metrics.get("step", "--")} | Batch Q {metrics.get("predicted_qs", "--")}',
-                self.live_q or 'Live actor Q: waiting for first action',
                 f'Loss | critic {metrics.get("critic_loss", "--")}  actor {metrics.get("actor_loss", "--")}',
                 f'Gripper Q {metrics.get("predicted_grasp_qs", "--")}  loss {metrics.get("grasp_critic_loss", "--")}',
             ]
@@ -105,6 +211,8 @@ class ActorLog(gym.Wrapper):
         self.panel = panel
         self.monitor = monitor
         self.counts = dict(success=0, failed=0, reset=0)
+        self.recent_episodes = deque(maxlen=20)
+        self.ep_intervened_steps = 0
         self.score_action = None
         self.next_q = 0.
 
@@ -115,11 +223,11 @@ class ActorLog(gym.Wrapper):
             self.panel.status.text = 'Policy | 7/1 roll, T/Y pitch, G/H yaw'
         self.episode += 1
         self.tick = 0
+        self.ep_intervened_steps = 0
         obs, info = self.env.reset(**kwargs)
         self.previous_obs = obs
         if self.monitor is not None:
-            self.monitor.live_q = ''
-        if self.monitor is not None:
+            self.monitor.live_guidance = None
             self.monitor.show(self.env.wrist_display_rgb, self.counts, observation=obs)
         return obs, info
 
@@ -134,6 +242,7 @@ class ActorLog(gym.Wrapper):
                 time.sleep(.02)
         if self.panel is not None and self.panel.success_requested:
             action = np.zeros(self.action_space.shape, dtype=self.action_space.dtype)
+        policy_action = np.asarray(action, dtype=np.float32)
         obs, reward, terminated, truncated, info = self.env.step(action)
         if self.panel is not None:
             if self.panel.success_requested:
@@ -152,8 +261,28 @@ class ActorLog(gym.Wrapper):
                 label = f'Human ({source}) | roll {rotation[0]:+.2f} pitch {rotation[1]:+.2f} yaw {rotation[2]:+.2f}'
             if self.panel.status.text != label:
                 self.panel.status.text = label
+        self.last_executed_action = info['executed_action']
+        if info.get('intervened'):
+            self.ep_intervened_steps += 1
+        guidance = None
+        if self.monitor is not None:
+            now = time.monotonic()
+            if self.monitor.enabled and self.score_action is not None and now >= self.next_q:
+                self.next_q = now + .5
+                pol_q, pol_jaw_q, pol_u, pol_std = self.score_action(self.previous_obs, policy_action)
+                if info['intervened']:
+                    hum_q, hum_jaw_q, hum_u, _ = self.score_action(self.previous_obs, self.last_executed_action)
+                    guidance = summarize_critic_guidance(pol_q, pol_u, human_q=hum_q, human_u=hum_u,
+                                                         jaw_q=hum_jaw_q, policy_std=pol_std)
+                else:
+                    guidance = summarize_critic_guidance(pol_q, pol_u, jaw_q=pol_jaw_q, policy_std=pol_std)
+                self.monitor.live_guidance = guidance
         row = dict(info, episode=self.episode, step=self.tick, reward=reward,
                    terminated=terminated, truncated=truncated)
+        if guidance is not None:
+            for key in ('policy_q', 'policy_u', 'policy_std', 'human_q', 'human_u', 'delta_q', 'jaw_q', 'hint'):
+                if key in guidance:
+                    row[f'live_{key}'] = guidance[key]
         for key in ('executed_action', 'cartesian_action', 'intervene_action'):
             if key in row:
                 row[key] = row[key].tolist()
@@ -162,15 +291,19 @@ class ActorLog(gym.Wrapper):
         if terminated or truncated:
             result = 'reset' if info['reason'] == 'operator_reset' else ('success' if info['success'] else 'failed')
             self.counts[result] += 1
+            if info['reason'] != 'operator_reset':
+                intv_rate = self.ep_intervened_steps / max(1, self.tick)
+                self.recent_episodes.append((bool(info['success']), self.ep_intervened_steps == 0, intv_rate, self.tick))
+                if self.monitor is not None:
+                    n = len(self.recent_episodes)
+                    auto_eps = [ok for ok, is_auto, _, _ in self.recent_episodes if is_auto]
+                    avg_intv = 100. * sum(r for _, _, r, _ in self.recent_episodes) / n
+                    avg_cycle = sum(t for _, _, _, t in self.recent_episodes) / n
+                    auto_txt = f'{sum(auto_eps)}/{len(auto_eps)}' if auto_eps else '0/0'
+                    self.monitor.rolling_summary = (
+                        f'Last {n} | Auto {auto_txt} | Intv {avg_intv:.1f}% | Cycle {avg_cycle:.0f} steps')
             self.stream.flush()
-        self.last_executed_action = info['executed_action']
         if self.monitor is not None:
-            now = time.monotonic()
-            if self.monitor.enabled and self.score_action is not None and now >= self.next_q:
-                self.next_q = now + .5
-                arm, jaw = self.score_action(self.previous_obs, self.last_executed_action)
-                self.monitor.live_q = f'Live actor Q | arm {arm:+.3f}' + (
-                    f'  jaw {jaw:+.3f}' if jaw is not None else '')
             self.monitor.show(self.env.wrist_display_rgb, self.counts, info, observation=obs)
         self.previous_obs = obs
         # At this upstream revision the evaluation loop exits only on terminated.
@@ -191,6 +324,10 @@ def main():
     parser.add_argument('--hil-impedance', action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument('--hil-impedance-profile', choices=('original', 'usb'), default='original')
     parser.add_argument('--hil-reset-jitter', action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument('--hil-reset-jitter-mm', type=float, default=None,
+                        help='Pregrasp peg/TCP XY randomization radius in mm (implies --hil-reset-jitter if > 0)')
+    parser.add_argument('--hil-hole-jitter-mm', type=float, default=0.,
+                        help='Workpiece/hole XY randomization radius in mm around nominal r08_c08')
     parser.add_argument('--hil-learned-gripper', action='store_true')
     parser.add_argument('--hil-port', type=int, default=5588,
                         help='Trainer request port; the next port is used for broadcasts')
@@ -255,7 +392,12 @@ def main():
     if args.hil_eval_hold_gripper or args.hil_eval_open_only:
         if not args.hil_eval_checkpoint or not args.hil_learned_gripper or args.hil_eval_approach_q:
             parser.error('Jaw controls require a seven-dimensional checkpoint rollout')
-    if args.hil_eval_near_start and (not args.hil_reset_jitter or not args.hil_eval_checkpoint or args.hil_eval_approach_q):
+    if args.hil_reset_jitter_mm is not None and (not np.isfinite(args.hil_reset_jitter_mm) or args.hil_reset_jitter_mm < 0.):
+        parser.error('--hil-reset-jitter-mm must be finite and nonnegative')
+    if not np.isfinite(args.hil_hole_jitter_mm) or args.hil_hole_jitter_mm < 0.:
+        parser.error('--hil-hole-jitter-mm must be finite and nonnegative')
+    if args.hil_eval_near_start and (not (args.hil_reset_jitter or (args.hil_reset_jitter_mm or 0.) > 0.)
+                                     or not args.hil_eval_checkpoint or args.hil_eval_approach_q):
         parser.error('--hil-eval-near-start requires a randomized checkpoint rollout')
     if args.hil_eval_checkpoint and (not args.hil_eval_checkpoint.name.startswith('checkpoint_')
                                      or not args.hil_eval_checkpoint.name[11:].isdigit()
@@ -343,6 +485,8 @@ def main():
                                solver_profile=args.hil_solver_profile, impedance=args.hil_impedance,
                                impedance_profile=args.hil_impedance_profile,
                                reset_jitter=args.hil_reset_jitter,
+                               reset_jitter_mm=args.hil_reset_jitter_mm,
+                               hole_jitter_mm=args.hil_hole_jitter_mm,
                                near_start=args.hil_near_start or args.hil_eval_near_start,
                                learned_gripper=args.hil_learned_gripper,
                                max_translation_mm_s=args.hil_max_translation_mm_s,
@@ -421,7 +565,7 @@ def main():
         if actor_log.monitor is not None:
             jax = train_rlpd.jax
 
-            score = jax.jit(estimate_action_q)
+            score = jax.jit(estimate_action_q_with_uncertainty)
 
             class ScoredAgent:
                 def __init__(self, model):
@@ -459,7 +603,7 @@ def main():
         trials = train_rlpd.FLAGS.eval_n_trajs or 20
         seed = train_rlpd.FLAGS.seed
         if args.hil_eval_approach_q:
-            score = jax.jit(estimate_action_q)
+            score = jax.jit(estimate_action_q_with_uncertainty)
             with (actor_output / 'approach_q.jsonl').open('x', encoding='utf-8') as report:
                 for index in range(trials):
                     obs, _ = env.reset(seed=seed + index, options={'reset_physics': index > 0})
@@ -531,7 +675,8 @@ def main():
                     if terminated or truncated or escaped:
                         result.update(success=bool(info['success'] and not escaped),
                                       reason='peg_outside_workspace' if escaped else info['reason'], steps=tick,
-                                      reset_xy_offset_m=reset_info.get('reset_xy_offset_m'))
+                                      reset_xy_offset_m=reset_info.get('reset_xy_offset_m'),
+                                      hole_xy_offset_m=reset_info.get('hole_xy_offset_m'))
                         report.write(json.dumps(result) + '\n')
                         report.flush()
                         print(json.dumps(result), flush=True)
@@ -640,6 +785,7 @@ def main():
                 for name, rows in mse_samples.items()
             }
             actor_updates = 0
+            mse_seed = jax.random.PRNGKey(0)
 
             def update_with_mse(model, batch, *values, **kwargs):
                 nonlocal actor_updates
@@ -647,7 +793,7 @@ def main():
                 if 'actor_loss' in info.get('actor', {}):
                     if actor_updates % 100 == 0:
                         for name, (obs, actions) in batches.items():
-                            predicted = updated.sample_actions(obs, argmax=True)
+                            predicted = updated.sample_actions(obs, argmax=True, seed=mse_seed)
                             info['actor'][name] = float(np.mean((np.asarray(predicted)[..., :6] - actions) ** 2))
                     actor_updates += 1
                 return updated, info
