@@ -328,6 +328,12 @@ def main():
                         help='Pregrasp peg/TCP XY randomization radius in mm (implies --hil-reset-jitter if > 0)')
     parser.add_argument('--hil-hole-jitter-mm', type=float, default=0.,
                         help='Workpiece/hole XY randomization radius in mm around nominal r08_c08')
+    parser.add_argument('--hil-pick-and-insert', action='store_true',
+                        help='Start with open gripper above table peg; must grasp, lift, transfer, insert and release')
+    parser.add_argument('--hil-pick-peg-distance-mm', type=float, default=60.,
+                        help='Distance in mm (-Y from hole) where the table peg starts in --hil-pick-and-insert mode')
+    parser.add_argument('--hil-episode-timeout-s', type=float, default=None,
+                        help='Episode time limit in simulated seconds (default: 40 s for --hil-pick-and-insert, 20 s otherwise)')
     parser.add_argument('--hil-learned-gripper', action='store_true')
     parser.add_argument('--hil-port', type=int, default=5588,
                         help='Trainer request port; the next port is used for broadcasts')
@@ -396,6 +402,12 @@ def main():
         parser.error('--hil-reset-jitter-mm must be finite and nonnegative')
     if not np.isfinite(args.hil_hole_jitter_mm) or args.hil_hole_jitter_mm < 0.:
         parser.error('--hil-hole-jitter-mm must be finite and nonnegative')
+    if not np.isfinite(args.hil_pick_peg_distance_mm) or args.hil_pick_peg_distance_mm < 40.:
+        parser.error('--hil-pick-peg-distance-mm must be finite and at least 40 mm')
+    if args.hil_episode_timeout_s is not None and (not np.isfinite(args.hil_episode_timeout_s) or args.hil_episode_timeout_s <= 0.):
+        parser.error('--hil-episode-timeout-s must be finite and positive')
+    if args.hil_pick_and_insert and not args.hil_learned_gripper:
+        parser.error('--hil-pick-and-insert requires --hil-learned-gripper')
     if args.hil_eval_near_start and (not (args.hil_reset_jitter or (args.hil_reset_jitter_mm or 0.) > 0.)
                                      or not args.hil_eval_checkpoint or args.hil_eval_approach_q):
         parser.error('--hil-eval-near-start requires a randomized checkpoint rollout')
@@ -487,6 +499,9 @@ def main():
                                reset_jitter=args.hil_reset_jitter,
                                reset_jitter_mm=args.hil_reset_jitter_mm,
                                hole_jitter_mm=args.hil_hole_jitter_mm,
+                               pick_and_insert=args.hil_pick_and_insert,
+                               pick_peg_distance_mm=args.hil_pick_peg_distance_mm,
+                               episode_timeout_s=args.hil_episode_timeout_s,
                                near_start=args.hil_near_start or args.hil_eval_near_start,
                                learned_gripper=args.hil_learned_gripper,
                                max_translation_mm_s=args.hil_max_translation_mm_s,

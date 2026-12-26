@@ -14,6 +14,7 @@
 - [續跑 5 mm checkpoint](docs/runbook/resume-5mm-checkpoint.md)
 - [5 mm 成功紀錄與資料位置](docs/experiments/hil-serl-5mm-success.md)
 - [A–E critic target 比較](docs/experiments/critic-target-comparison.md)
+- [Stage 1 保守 Critic（TD / CQL / Cal-QL / APL）比較](docs/experiments/conservative-critic-comparison.md)
 > 下方既有收集統計與效能數字屬於 main，不代表本分支已完成原生驗證。
 
 YAM 夾取白色 peg，搬運至黑色工件並插入、開爪，最後確認 peg 落底。

@@ -341,6 +341,7 @@ class YamPickInsertEnv:
         self.truncated = self.terminated.clone()
         self.success = self.terminated.clone()
         self.was_lifted = np.zeros(self.num_envs, dtype=bool)
+        self.lift_height_m = cfg.MIN_LIFTED_PEG_CENTER_Z_M
         self.settle_seconds = np.zeros(self.num_envs)
         self.max_radial_violation = np.zeros(self.num_envs)
         self.max_bottom_penetration = np.zeros(self.num_envs)
@@ -474,7 +475,7 @@ class YamPickInsertEnv:
         for index in range(self.num_envs):
             if not active[index]:
                 continue
-            self.was_lifted[index] |= pose[index, 2] >= cfg.MIN_LIFTED_PEG_CENTER_Z_M
+            self.was_lifted[index] |= pose[index, 2] >= self.lift_height_m
             top = self.scene.workpiece_positions[index].copy()
             top[2] += cfg.WORKPIECE_HEIGHT_M
             metric = peg_geometry(pose[index, :3], Rotation.from_quat(pose[index, 3:]).apply([0, 0, 1]),

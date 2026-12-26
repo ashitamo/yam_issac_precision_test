@@ -84,10 +84,10 @@ class CollectionWristMonitor:
                 x, y, z = observation['state'][0, 12:15] * 1000.
                 lines.append(f'TCP base (mm)  X {x:.2f}  Y {y:.2f}  Z {z:.2f}')
             if info and 'tip_depth_mm' in info:
+                lifted_str = f' | Lifted {"yes" if info.get("was_lifted") else "no"}' if info.get('pick_and_insert') else ''
                 lines.append(
                     f'Tip depth {info["tip_depth_mm"]:.1f}/{info.get("success_depth_mm", 5.0):g} mm | '
-                    f'In hole {"yes" if info.get("held_inside") else "no"} | '
-                    f'Slip {info.get("peg_slip_mm", 0.):.1f} mm')
+                    f'In hole {"yes" if info.get("held_inside") else "no"}{lifted_str}')
             frame = cv2.copyMakeBorder(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR),
                                        0, 8 + len(lines) * line_height, 0, 0,
                                        cv2.BORDER_CONSTANT, value=(22, 22, 22))
@@ -135,6 +135,12 @@ def main():
                         help='Pregrasp peg/TCP XY randomization radius in mm (implies --reset-jitter if > 0)')
     parser.add_argument('--hole-jitter-mm', type=float, default=0.,
                         help='Workpiece/hole XY randomization radius in mm around nominal r08_c08')
+    parser.add_argument('--pick-and-insert', action='store_true',
+                        help='Start with open gripper above table peg; must grasp, lift, transfer, insert and release')
+    parser.add_argument('--pick-peg-distance-mm', type=float, default=60.,
+                        help='Distance in mm (-Y from hole) where the table peg starts in --pick-and-insert mode')
+    parser.add_argument('--episode-timeout-s', type=float, default=None,
+                        help='Episode time limit in simulated seconds (default: 40 s for --pick-and-insert, 20 s otherwise)')
     parser.add_argument('--firm-grip', action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument('--workspace', action=argparse.BooleanOptionalAction, default=True,
                         help='Use the same TCP workspace limits as the training actor')
@@ -166,6 +172,12 @@ def main():
         parser.error('--reset-jitter-mm must be finite and nonnegative')
     if not np.isfinite(args.hole_jitter_mm) or args.hole_jitter_mm < 0.:
         parser.error('--hole-jitter-mm must be finite and nonnegative')
+    if not np.isfinite(args.pick_peg_distance_mm) or args.pick_peg_distance_mm < 40.:
+        parser.error('--pick-peg-distance-mm must be finite and at least 40 mm')
+    if args.episode_timeout_s is not None and (not np.isfinite(args.episode_timeout_s) or args.episode_timeout_s <= 0.):
+        parser.error('--episode-timeout-s must be finite and positive')
+    if args.pick_and_insert and args.fixed_gripper:
+        parser.error('--pick-and-insert requires an active gripper (cannot use --fixed-gripper)')
     print(f'[HIL] Demo file: {args.output.resolve()}', flush=True)
     print(f'[HIL] Arm control: {"TCP impedance" if args.impedance else "position IK"}', flush=True)
     release_10hz = args.policy_hz == 10 and not args.fixed_gripper
@@ -176,6 +188,9 @@ def main():
                        solver_profile=args.solver_profile, impedance=args.impedance,
                        reset_jitter=args.reset_jitter, reset_jitter_mm=args.reset_jitter_mm,
                        hole_jitter_mm=args.hole_jitter_mm,
+                       pick_and_insert=args.pick_and_insert,
+                       pick_peg_distance_mm=args.pick_peg_distance_mm,
+                       episode_timeout_s=args.episode_timeout_s,
                        impedance_profile=args.impedance_profile,
                        limit_workspace=args.workspace, firm_grip=args.firm_grip,
                        max_rotation_rad_s=args.max_rotation_rad_s,
@@ -218,7 +233,10 @@ def collect(env, args, panel, monitor=None):
             monitor.show(getattr(env, 'wrist_display_rgb', None), completed=completed,
                          target=args.episodes, reset_info=reset_info, observation=obs)
         if panel is not None:
-            panel.status.text = f'Saved {completed}/{args.episodes} | {cfg.HIL_EPISODE_TIMEOUT_S:g} s per episode'
+            timeout_s = getattr(env, 'episode_timeout_s', None)
+            if not isinstance(timeout_s, (int, float)):
+                timeout_s = cfg.HIL_EPISODE_TIMEOUT_S
+            panel.status.text = f'Saved {completed}/{args.episodes} | {timeout_s:g} s per episode'
             if getattr(args, 'fixed_gripper', False):
                 print('[HIL] Ready. Fixed gripper; use PS2, Xbox or keyboard to move.', flush=True)
             else:

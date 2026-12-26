@@ -1,6 +1,7 @@
 """Gymnasium bridge for HIL-SERL's fixed-gripper pixel SAC experiment."""
 
 from pathlib import Path
+import gc
 import json
 import sys
 import time
@@ -121,12 +122,12 @@ def couple_fingers(root):
 WRIST_RESOLUTIONS = {'legacy': (256, 144), 'hd': (640, 360), '720p': (1280, 720)}
 
 
-def project_insertion_target(target, pregrasp, *, xy_limit_m=.025):
+def project_insertion_target(target, pregrasp, *, xy_limit_m=.025, z_max_m=.015):
     from scipy.spatial.transform import Rotation
 
     bounded = target.copy()
     bounded[:, :3] = pregrasp[:, :3] + np.clip(
-        target[:, :3] - pregrasp[:, :3], [-xy_limit_m, -xy_limit_m, -.110], [xy_limit_m, xy_limit_m, .015])
+        target[:, :3] - pregrasp[:, :3], [-xy_limit_m, -xy_limit_m, -.110], [xy_limit_m, xy_limit_m, z_max_m])
     reference = Rotation.from_quat(pregrasp[:, 3:])
     offset = (Rotation.from_quat(target[:, 3:]) * reference.inv()).as_rotvec()
     bounded[:, 3:] = (Rotation.from_rotvec(np.clip(offset, -.12, .12)) * reference).as_quat()
@@ -136,7 +137,8 @@ def project_insertion_target(target, pregrasp, *, xy_limit_m=.025):
 class YamInsertion(gym.Env):
     def __init__(self, *, device='cpu', headless=False, intervention=False, manual=False, fake=False,
                  solver_profile='fast', impedance=False, impedance_profile='original',
-                 reset_jitter=False, reset_jitter_mm=None, hole_jitter_mm=0., learned_gripper=False,
+                 reset_jitter=False, reset_jitter_mm=None, hole_jitter_mm=0.,
+                 pick_and_insert=False, pick_peg_distance_mm=60., episode_timeout_s=None, learned_gripper=False,
                  hd_wrist=False, wrist_resolution=None, limit_workspace=False, max_translation_mm_s=None, wrist_crop=1.,
                  max_rotation_rad_s=None, firm_grip=None, near_start=False, policy_hz=30, diagnostics=Path('hil_serl_data/analysis/hil_yam')):
         self.action_space = gym.spaces.Box(-1., 1., shape=(7 if learned_gripper else 6,), dtype=np.float32)
@@ -170,12 +172,27 @@ class YamInsertion(gym.Env):
             raise ValueError('reset_jitter_mm must be finite and nonnegative')
         if not np.isfinite(hole_jitter_mm) or hole_jitter_mm < 0.:
             raise ValueError('hole_jitter_mm must be finite and nonnegative')
+        if not np.isfinite(pick_peg_distance_mm) or pick_peg_distance_mm < 40.:
+            raise ValueError('pick_peg_distance_mm must be finite and at least 40 mm')
+        if episode_timeout_s is not None and (not np.isfinite(episode_timeout_s) or episode_timeout_s <= 0.):
+            raise ValueError('episode_timeout_s must be finite and positive')
+        self.pick_and_insert = bool(pick_and_insert)
+        self.pick_peg_distance_m = float(pick_peg_distance_mm) / 1000.
+        self.episode_timeout_s = float(
+            episode_timeout_s if episode_timeout_s is not None
+            else (40.0 if self.pick_and_insert else cfg.HIL_EPISODE_TIMEOUT_S))
         self.reset_jitter_radius_m = (
             float(reset_jitter_mm) / 1000. if reset_jitter_mm is not None
             else (RESET_JITTER_RADIUS_M if reset_jitter else 0.))
         self.reset_jitter = self.reset_jitter_radius_m > 0.
         self.hole_jitter_radius_m = float(hole_jitter_mm) / 1000.
-        self.workspace_xy_limit_m = max(.025, self.reset_jitter_radius_m + self.hole_jitter_radius_m + .025)
+        if self.pick_and_insert:
+            self.workspace_xy_limit_m = max(
+                .025, self.pick_peg_distance_m + self.reset_jitter_radius_m + self.hole_jitter_radius_m + .035)
+            self.workspace_z_max_m = .055
+        else:
+            self.workspace_xy_limit_m = max(.025, self.reset_jitter_radius_m + self.hole_jitter_radius_m + .025)
+            self.workspace_z_max_m = .015
         self.near_start = near_start
         if fake:
             return
@@ -219,8 +236,12 @@ class YamInsertion(gym.Env):
         self.sim = create_simulation(device)
         hole = np.asarray(get_grid_point(GRID_ID)['hole_position_m'])
         self.nominal_hole = hole.copy()
-        target = hole + np.array([0., 0., .065])
-        self.sim.set_camera_view(target + np.array([.20, .22, .10]), target)
+        if self.pick_and_insert:
+            target = hole + np.array([0., -0.5 * self.pick_peg_distance_m, .055])
+            self.sim.set_camera_view(target + np.array([.24, .22, .14]), target)
+        else:
+            target = hole + np.array([0., 0., .065])
+            self.sim.set_camera_view(target + np.array([.20, .22, .10]), target)
         light = sim_utils.DomeLightCfg(intensity=cfg.LIGHT_INTENSITY)
         light.func('/World/Light', light)
         hole_mouth = hole + np.array([0., 0., cfg.WORKPIECE_HEIGHT_M])
@@ -243,7 +264,7 @@ class YamInsertion(gym.Env):
         self.nominal_joints = np.asarray(seed['joints'])
         self.nominal_peg = np.asarray(seed['peg_pose'])
         self.closed_opening = seed['opening']
-        if self.reset_jitter or self.near_start:
+        if self.reset_jitter or self.near_start or self.pick_and_insert:
             import xml.etree.ElementTree as ET
             robot_cfg = self.scene.robot.config
             urdf = ET.parse(robot_cfg.cumotion_dir / robot_cfg.urdf_filename).getroot()
@@ -252,7 +273,7 @@ class YamInsertion(gym.Env):
             raise RuntimeError('Workpiece collider verification failed')
         servo_hz = 60 if self.solver_profile == 'fast' and not self.impedance else 240
         self.low = YamPickInsertEnv(self.scene, CLEARANCE_MM, control_period_s=1/servo_hz,
-                                    max_episode_seconds=cfg.HIL_EPISODE_TIMEOUT_S,
+                                    max_episode_seconds=self.episode_timeout_s,
                                     require_release=self.manual or self.learned_gripper,
                                     success_depth_m=(cfg.HIL_SUCCESS_DEPTH_M if self.policy_hz == 30
                                                      and (self.manual or self.learned_gripper)
@@ -260,6 +281,9 @@ class YamInsertion(gym.Env):
         self.low.lean_step = self.solver_profile == 'fast'
         self.low.hil_held_insertion = not self.low.require_release
         self.low.release_use_tip = self.policy_hz == 10 and self.low.require_release
+        if self.pick_and_insert:
+            # Table peg center starts at 25 mm and must reach >= 57 mm to clear the 32 mm workpiece.
+            self.low.lift_height_m = 0.050
         self.low.enforce_contact_history = False
         self.low.enforce_radial_history = False
         if self.solver_profile == 'fast':
@@ -269,6 +293,7 @@ class YamInsertion(gym.Env):
                                         impedance_profile=self.impedance_profile,
                                         policy_period_s=self.policy_period_s)
         self.warm_camera = True
+        self._reset_count = 0
 
     def _settle_pregrasp(self, joints, pose, *, reset_physics):
         import torch
@@ -280,6 +305,7 @@ class YamInsertion(gym.Env):
                                                   impedance_profile=self.impedance_profile,
                                                   policy_period_s=self.policy_period_s)
             self.warm_camera = True
+        self._reset_count = 0
 
         joint_defaults = tensor(self.scene.robot.articulation.data.default_joint_pos)
         joint_defaults[0] = joint_defaults.new_tensor(joints)
@@ -302,8 +328,47 @@ class YamInsertion(gym.Env):
         peg_now = self.raw['privileged']['peg_pose_base'][0, :3]
         return float((peg_now - peg_start).norm()) <= cfg.MAX_HOLD_SLIP_M
 
+    def _settle_table_start(self, joints, pose, *, reset_physics):
+        import torch
+        from env_yam import tensor, xyzw_to_wxyz
+
+        if reset_physics:
+            self.sim.reset()
+            self.cartesian = type(self.cartesian)(self.low, impedance=self.impedance,
+                                                  impedance_profile=self.impedance_profile,
+                                                  policy_period_s=self.policy_period_s)
+            self.warm_camera = True
+        self._reset_count = 0
+
+        joint_defaults = tensor(self.scene.robot.articulation.data.default_joint_pos)
+        joint_defaults[0] = joint_defaults.new_tensor(joints)
+        peg_defaults = tensor(self.scene.peg.data.default_root_state)
+        peg_defaults[0, :3] = peg_defaults.new_tensor(pose[:3])
+        peg_defaults[0, 3:7] = xyzw_to_wxyz(peg_defaults.new_tensor(pose[3:]))
+        self.raw, _ = self.cartesian.reset()
+        self.opening = cfg.GRASP_OPENING_M
+        self.expert = None
+        command = torch.zeros((1, 7), device=self.low.device)
+        command[0, 6] = self.opening
+        policy_servo_steps = self.cartesian.servo_steps
+        self.cartesian.servo_steps = round(cfg.POLICY_PERIOD_S / self.low.control_period)
+        try:
+            for _ in range(4):
+                self.raw, _, _, _, _ = self.cartesian.step(command)
+        finally:
+            self.cartesian.servo_steps = policy_servo_steps
+        peg_now = self.raw['privileged']['peg_pose_base'][0, :3].cpu().numpy()
+        return float(np.linalg.norm(peg_now - pose[:3])) <= 0.005
+
     def reset(self, *, seed=None, options=None):
         super().reset(seed=seed)
+
+        self._reset_count += 1
+        if self._reset_count % 15 == 0:
+            gc.collect()
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
         self.reset_xy_offset = np.zeros(2)
         self.hole_xy_offset = np.zeros(2)
@@ -324,33 +389,68 @@ class YamInsertion(gym.Env):
                 self.hole_xy_offset = radius * np.array([np.cos(angle), np.sin(angle)])
             hole_pos = self.nominal_hole + np.array([self.hole_xy_offset[0], self.hole_xy_offset[1], 0.])
             self.scene.set_workpiece_positions([hole_pos])
-        if self.reset_jitter:
-            angle = self.np_random.uniform(0., 2. * np.pi)
-            radius = self.reset_jitter_radius_m * np.sqrt(self.np_random.random())
-            self.reset_xy_offset = radius * np.array([np.cos(angle), np.sin(angle)])
-            if options and 'reset_xy_offset_m' in options:
-                xy = np.asarray(options['reset_xy_offset_m'], dtype=float)
-                if xy.shape != (2,) or not np.isfinite(xy).all() or np.linalg.norm(xy) > self.reset_jitter_radius_m + 1e-8:
-                    raise ValueError('Recorded reset offset must be inside the jitter disk')
-                self.reset_xy_offset = xy.copy()
-        if self.reset_jitter or z_offset:
-            ids = robot.arm_joint_indices
-            joints[ids], pose = offset_pregrasp(self.reset_arm_joints, self.nominal_joints[ids],
-                                                self.nominal_peg, robot.config.ee_position_in_gripper_m,
-                                                self.reset_xy_offset, z_offset)
+        else:
+            hole_pos = self.nominal_hole.copy()
 
-        settled = self._settle_pregrasp(joints, pose, reset_physics=bool(options and options.get('reset_physics')))
-        if not settled:
-            print('[HIL] Pregrasp slipped; retrying the same start after clearing PhysX.', flush=True)
-            self.pregrasp_reset_retries += 1
-            settled = self._settle_pregrasp(joints, pose, reset_physics=True)
-        if not settled and self.reset_jitter and not z_offset and not (options and 'reset_xy_offset_m' in options):
-            print('[HIL] Retrying pregrasp from the nominal position.', flush=True)
-            self.pregrasp_reset_retries += 1
-            self.reset_xy_offset.fill(0.)
-            settled = self._settle_pregrasp(self.nominal_joints, self.nominal_peg, reset_physics=True)
-        if not settled:
-            raise RuntimeError('Peg could not hold its pregrasp pose after PhysX reset retries')
+        if self.pick_and_insert:
+            nominal_table_xy = self.nominal_hole[:2] + np.array([0., -self.pick_peg_distance_m])
+            if self.reset_jitter:
+                if options and 'reset_xy_offset_m' in options:
+                    xy = np.asarray(options['reset_xy_offset_m'], dtype=float)
+                    if xy.shape != (2,) or not np.isfinite(xy).all() or np.linalg.norm(xy) > self.reset_jitter_radius_m + 1e-8:
+                        raise ValueError('Recorded reset offset must be inside the jitter disk')
+                    self.reset_xy_offset = xy.copy()
+                else:
+                    for _ in range(32):
+                        angle = self.np_random.uniform(0., 2. * np.pi)
+                        radius = self.reset_jitter_radius_m * np.sqrt(self.np_random.random())
+                        cand = radius * np.array([np.cos(angle), np.sin(angle)])
+                        if np.linalg.norm((nominal_table_xy + cand) - hole_pos[:2]) >= 0.038:
+                            self.reset_xy_offset = cand
+                            break
+            peg_xy = nominal_table_xy + self.reset_xy_offset
+            pose = np.array([peg_xy[0], peg_xy[1], cfg.PEG_LENGTH_M / 2., 0., 0., 0., 1.], dtype=float)
+            ids = robot.arm_joint_indices
+            tcp_xy_delta = peg_xy - self.nominal_hole[:2]
+            joints[ids], _ = offset_pregrasp(self.reset_arm_joints, self.nominal_joints[ids],
+                                             self.nominal_peg, robot.config.ee_position_in_gripper_m,
+                                             tcp_xy_delta, -0.035)
+            joints[robot.gripper_joint_indices] = robot.opening_to_joint_position(cfg.GRASP_OPENING_M)
+            settled = self._settle_table_start(joints, pose, reset_physics=bool(options and options.get('reset_physics')))
+            if not settled:
+                self.pregrasp_reset_retries += 1
+                settled = self._settle_table_start(joints, pose, reset_physics=True)
+            if not settled:
+                raise RuntimeError('Table peg could not settle during pick-and-insert reset')
+            z_offset = 0.
+        else:
+            if self.reset_jitter:
+                angle = self.np_random.uniform(0., 2. * np.pi)
+                radius = self.reset_jitter_radius_m * np.sqrt(self.np_random.random())
+                self.reset_xy_offset = radius * np.array([np.cos(angle), np.sin(angle)])
+                if options and 'reset_xy_offset_m' in options:
+                    xy = np.asarray(options['reset_xy_offset_m'], dtype=float)
+                    if xy.shape != (2,) or not np.isfinite(xy).all() or np.linalg.norm(xy) > self.reset_jitter_radius_m + 1e-8:
+                        raise ValueError('Recorded reset offset must be inside the jitter disk')
+                    self.reset_xy_offset = xy.copy()
+            if self.reset_jitter or z_offset:
+                ids = robot.arm_joint_indices
+                joints[ids], pose = offset_pregrasp(self.reset_arm_joints, self.nominal_joints[ids],
+                                                    self.nominal_peg, robot.config.ee_position_in_gripper_m,
+                                                    self.reset_xy_offset, z_offset)
+
+            settled = self._settle_pregrasp(joints, pose, reset_physics=bool(options and options.get('reset_physics')))
+            if not settled:
+                print('[HIL] Pregrasp slipped; retrying the same start after clearing PhysX.', flush=True)
+                self.pregrasp_reset_retries += 1
+                settled = self._settle_pregrasp(joints, pose, reset_physics=True)
+            if not settled and self.reset_jitter and not z_offset and not (options and 'reset_xy_offset_m' in options):
+                print('[HIL] Retrying pregrasp from the nominal position.', flush=True)
+                self.pregrasp_reset_retries += 1
+                self.reset_xy_offset.fill(0.)
+                settled = self._settle_pregrasp(self.nominal_joints, self.nominal_peg, reset_physics=True)
+            if not settled:
+                raise RuntimeError('Peg could not hold its pregrasp pose after PhysX reset retries')
         self.low.episode_steps.zero_()
         self.raw = self.cartesian.boundary_observation = self.low.get_observations()
         if self.low.require_release:
@@ -463,21 +563,26 @@ class YamInsertion(gym.Env):
             if jaw < 0:
                 self.low.release_eligible[0] = False
             elif self.opening == self.closed_opening:
-                geometry = self.insertion_geometry()
-                slip = np.linalg.norm(self._peg_in_tcp() - self.grasp_offset)
-                slip_exceeded = slip > cfg.MAX_HOLD_SLIP_M
-                inside = self._release_inside(geometry)
-                self.low.release_eligible[0] = (inside
-                                                and geometry['depth'] >= self.low.success_depth_m
-                                                and (self.policy_hz == 10 or not slip_exceeded))
-                if self.policy_hz == 10:
-                    premature_release = not self.low.release_eligible[0]
-                    if slip_exceeded:
-                        print(f'[HIL] Warning: peg slip at opening {slip * 1000:.2f} mm '
-                              f'exceeds {cfg.MAX_HOLD_SLIP_M * 1000:g} mm', flush=True)
-                    print(f"[HIL] Open: depth {geometry['depth'] * 1000:.2f} mm, "
-                          f"tip_inside={inside}, slip {slip * 1000:.2f} mm, "
-                          f"eligible={bool(self.low.release_eligible[0])}", flush=True)
+                if self.pick_and_insert and not bool(self.low.was_lifted[0]):
+                    self.low.release_eligible[0] = False
+                    print(f'[HIL] Open before lift (peg_z {float(self.raw["privileged"]["peg_pose_base"][0, 2]) * 1000:.1f} mm < '
+                          f'{self.low.lift_height_m * 1000:.0f} mm); allowing re-grasp.', flush=True)
+                else:
+                    geometry = self.insertion_geometry()
+                    slip = 0. if self.pick_and_insert else np.linalg.norm(self._peg_in_tcp() - self.grasp_offset)
+                    slip_exceeded = (not self.pick_and_insert) and slip > cfg.MAX_HOLD_SLIP_M
+                    inside = self._release_inside(geometry)
+                    self.low.release_eligible[0] = (inside
+                                                    and geometry['depth'] >= self.low.success_depth_m
+                                                    and (self.policy_hz == 10 or not slip_exceeded))
+                    if self.policy_hz == 10:
+                        premature_release = not self.low.release_eligible[0]
+                        if slip_exceeded:
+                            print(f'[HIL] Warning: peg slip at opening {slip * 1000:.2f} mm '
+                                  f'exceeds {cfg.MAX_HOLD_SLIP_M * 1000:g} mm', flush=True)
+                        print(f"[HIL] Open: depth {geometry['depth'] * 1000:.2f} mm, "
+                              f"tip_inside={inside}, lifted={bool(self.low.was_lifted[0])}, "
+                              f"eligible={bool(self.low.release_eligible[0])}", flush=True)
         if jaw:
             self.opening = cfg.GRASP_OPENING_M if jaw > 0 else self.closed_opening
         action, cartesian_action = self._cartesian_command(action, source)
@@ -493,7 +598,9 @@ class YamInsertion(gym.Env):
             self.expert.observe(dt, observation=obs)
 
         def project_target(target):
-            return project_insertion_target(target, self.workspace_reference, xy_limit_m=self.workspace_xy_limit_m)
+            return project_insertion_target(target, self.workspace_reference,
+                                            xy_limit_m=self.workspace_xy_limit_m,
+                                            z_max_m=self.workspace_z_max_m)
 
         self.low.terminal_observer = capture_terminal
         try:
@@ -520,6 +627,8 @@ class YamInsertion(gym.Env):
                     reset_xy_offset_m=self.reset_xy_offset.tolist(),
                     hole_xy_offset_m=self.hole_xy_offset.tolist(),
                     hole_position_m=self.scene.workpiece_positions[0].tolist(),
+                    pick_and_insert=self.pick_and_insert,
+                    was_lifted=bool(self.low.was_lifted[0]),
                     workspace_limited=self.limit_workspace,
                     pregrasp_reset_retries=self.pregrasp_reset_retries,
                     wrist_render_size=list(self.wrist_resolution),

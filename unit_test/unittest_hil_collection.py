@@ -75,6 +75,14 @@ class CollectionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             YamInsertion(fake=True, reset_jitter_mm=-2.)
 
+        stage2 = YamInsertion(fake=True, pick_and_insert=True, pick_peg_distance_mm=60., learned_gripper=True)
+        self.assertTrue(stage2.pick_and_insert)
+        self.assertAlmostEqual(stage2.pick_peg_distance_m, 0.060)
+        self.assertAlmostEqual(stage2.workspace_xy_limit_m, 0.095)
+        self.assertAlmostEqual(stage2.workspace_z_max_m, 0.055)
+        with self.assertRaises(ValueError):
+            YamInsertion(fake=True, pick_and_insert=True, pick_peg_distance_mm=20., learned_gripper=True)
+
     def test_critic_delta_q_and_uncertainty_guidance(self):
         from train_hil_yam import estimate_action_q_with_uncertainty, summarize_critic_guidance
 
@@ -137,4 +145,56 @@ class CollectionTests(unittest.TestCase):
         g5 = summarize_critic_guidance(0.20, 0.11)
         self.assertEqual(g5['status_label'], 'HIGH UNCERTAINTY')
         self.assertEqual(g5['status_level'], 'red')
+
+    def test_conservative_critic_losses_td_cql_calql_apl(self):
+        import jax
+        import jax.numpy as jnp
+        from compare_hil_conservative import compute_mc_returns, make_conservative_critic_loss_fn
+
+        rows = [dict(rewards=0.0), dict(rewards=0.0), dict(rewards=1.0)]
+        compute_mc_returns(rows, [False, False, True], discount=0.9)
+        self.assertAlmostEqual(float(rows[2]['mc']), 1.0, places=5)
+        self.assertAlmostEqual(float(rows[1]['mc']), 0.9, places=5)
+        self.assertAlmostEqual(float(rows[0]['mc']), 0.81, places=5)
+
+        class FakeDist:
+            def sample(self, seed):
+                return jnp.zeros((4, 6), dtype=jnp.float32)
+
+        class FakeAgent:
+            config = dict(critic_subsample_size=None, critic_ensemble_size=2, discount=0.97, backup_entropy=False)
+
+            def _compute_next_actions(self, batch, rng):
+                return jnp.zeros((4, 6), dtype=jnp.float32), jnp.zeros((4,), dtype=jnp.float32)
+
+            def forward_target_critic(self, obs, actions, rng=None):
+                return jnp.full((2, 4), 0.5, dtype=jnp.float32)
+
+            def forward_critic(self, obs, actions, rng=None, grad_params=None):
+                base = jnp.mean(jnp.abs(actions), axis=-1)
+                return jnp.stack([base, base + 0.1], axis=0)
+
+            def forward_policy(self, obs, rng=None, train=False):
+                return FakeDist()
+
+        agent = FakeAgent()
+        batch = dict(
+            observations=jnp.zeros((4, 2)),
+            next_observations=jnp.zeros((4, 2)),
+            actions=jnp.zeros((4, 7)),
+            rewards=jnp.array([0., 0., 1., 0.], dtype=jnp.float32),
+            masks=jnp.array([1., 1., 0., 1.], dtype=jnp.float32),
+            mc=jnp.array([0.8, 0.9, 1.0, 0.0], dtype=jnp.float32),
+            is_demo=jnp.array([1., 1., 0., 0.], dtype=jnp.float32),
+        )
+        rng = jax.random.PRNGKey(0)
+        losses = {}
+        for method in ('TD', 'CQL', 'CALQL', 'APL'):
+            fn = make_conservative_critic_loss_fn(method, cql_alpha=0.2, num_ood_actions=2)
+            loss, info = fn(agent, batch, params=None, rng=rng)
+            self.assertTrue(np.isfinite(float(loss)))
+            losses[method] = (float(loss), float(info['cql_penalty']))
+        self.assertEqual(losses['TD'][1], 0.0)
+        self.assertGreater(losses['CALQL'][1], losses['CQL'][1])
+        self.assertLess(losses['APL'][1], losses['CQL'][1])
 
